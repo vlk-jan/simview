@@ -31,6 +31,16 @@ export function decodeStateField(str, width) {
     );
 }
 
+// JSON has no NaN, so a NaN pose written as a plain list arrives as null --
+// which reads as 0 and would put the body at the origin. Restores the NaN a
+// float32 blob carries, which Body.js hides.
+function nullPoseToNaN(bodyTransform) {
+    for (const row of Array.isArray(bodyTransform[0]) ? bodyTransform : [bodyTransform]) {
+        if (!Array.isArray(row)) continue;
+        for (let k = 0; k < row.length; k++) if (row[k] === null) row[k] = NaN;
+    }
+}
+
 // Expand any binary-encoded per-body fields in a states chunk in place, so all
 // downstream consumers see the same nested-array shape as plain JSON states.
 export function decodeStatesChunk(chunk) {
@@ -44,6 +54,7 @@ export function decodeStatesChunk(chunk) {
                     bodyState[field] = decodeStateField(v, widths[field]);
                 }
             }
+            if (Array.isArray(bodyState.bodyTransform)) nullPoseToNaN(bodyState.bodyTransform);
         }
     }
 }

@@ -23,6 +23,9 @@ export class Polyline {
         this.group.name = this.name;
         this.group.visible = this.userVisible;
         this.lines = [];
+        // Frame index each batch's buffers currently hold (per-frame form).
+        this._shownIndex = [];
+        this._index = null;
 
         const color = new THREE.Color(...(data.color || [1, 1, 1]));
         const opts = { color, linewidth: data.width || 1 };
@@ -51,15 +54,27 @@ export class Polyline {
     #geometry(flat) {
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute("position", new THREE.BufferAttribute(flat, 3));
+        // Per-frame dashed lines refill this in place (computeLineDistances
+        // would allocate a new attribute, and GPU buffer, every frame).
+        if (this.frames && this.dashed) {
+            geometry.setAttribute("lineDistance", new THREE.BufferAttribute(new Float32Array(flat.length / 3), 1));
+        }
         return geometry;
     }
 
-    // Per-frame form: copy frame `index`'s vertices into each batch's
-    // geometry and draw up to the first NaN row.
+    // Per-frame form: copy frame `index`'s vertices into each visible
+    // batch's geometry and draw up to the first NaN row. Batches already
+    // showing `index` are skipped (smooth playback calls this every tick);
+    // hidden ones catch up in refreshBatchVisibility.
     update(index) {
         if (!this.frames) return;
+        this._index = index;
         const stride = this.maxVertices * 3;
+        const batchManager = this.app.batchManager;
         for (let b = 0; b < this.batchSize; b++) {
+            if (this._shownIndex[b] === index) continue;
+            if (batchManager?.isBatchVisible && !batchManager.isBatchVisible(b)) continue;
+            this._shownIndex[b] = index;
             const line = this.lines[b];
             const position = line.geometry.attributes.position;
             const base = (index * this.batchSize + b) * stride;
@@ -78,7 +93,16 @@ export class Polyline {
             }
             line.geometry.setDrawRange(0, count);
             position.needsUpdate = true;
-            if (this.dashed) line.computeLineDistances();
+            if (this.dashed) {
+                const distance = line.geometry.attributes.lineDistance;
+                const d = distance.array;
+                d[0] = 0;
+                for (let v = 1; v < this.maxVertices; v++) {
+                    const i = v * 3;
+                    d[v] = d[v - 1] + Math.hypot(array[i] - array[i - 3], array[i + 1] - array[i - 2], array[i + 2] - array[i - 1]);
+                }
+                distance.needsUpdate = true;
+            }
         }
     }
 
@@ -86,6 +110,7 @@ export class Polyline {
         const batchManager = this.app.batchManager;
         if (!batchManager?.isBatchVisible) return;
         this.lines.forEach((line, i) => (line.visible = batchManager.isBatchVisible(i)));
+        if (this._index !== null) this.update(this._index);
     }
 
     setVisible(flag) {

@@ -112,9 +112,14 @@ export class InteractionController {
             Array.from(this.app.bodies.values()).flatMap((body) => {
                 const group = body.getObject3D();
                 if (!group || group.visible === false) return [];
-                return group.children.filter(
+                const targets = group.children.filter(
                     (child) => (child.isMesh || child.isPoints) && child.visible !== false
                 );
+                // THREE caches an InstancedMesh's bounding sphere at its first
+                // raycast, and moving instances doesn't invalidate it: clicks
+                // would miss a body once it left where it was first clicked.
+                targets.forEach((child) => child.isInstancedMesh && child.computeBoundingSphere());
+                return targets;
             }),
             true // Enable recursive raycasting
         );

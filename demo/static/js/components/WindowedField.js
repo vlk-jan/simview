@@ -44,6 +44,11 @@ export class WindowedField {
         this._windows = new Map();
         // windowIndex -> in-flight promise, so a window is only fetched once.
         this._pending = new Map();
+        // windowIndex -> AbortController of its in-flight fetch.
+        this._controllers = new Map();
+        // Set once the server reports a blob of the wrong size: nothing in it
+        // can be trusted, so the field stops fetching (see _fetchWindow).
+        this._broken = false;
         // windowIndex -> Date.now() of its last failed fetch (see RETRY_BACKOFF_MS).
         this._failedAt = new Map();
         // windowIndex list, least recently used first.
@@ -85,6 +90,7 @@ export class WindowedField {
             this.totalFrames
         );
         this._targetWindow = wanted[0];
+        this._abortSuperseded();
         for (const windowIndex of wanted) {
             this._fetchWindow(windowIndex);
         }
@@ -96,7 +102,22 @@ export class WindowedField {
         this._accessOrder.push(windowIndex);
     }
 
+    // Scrubbing starts a fetch for every window it passes over; without this
+    // the window the playhead stopped on queues behind all of them. Keeps
+    // target-1..target+2, which covers both bracketing frames' windows (and
+    // their prefetches) when smooth playback reads lo and hi in turn.
+    _abortSuperseded() {
+        const target = this._targetWindow;
+        for (const [windowIndex, controller] of this._controllers) {
+            if (windowIndex >= target - 1 && windowIndex <= target + 2) continue;
+            controller.abort();
+            this._controllers.delete(windowIndex);
+            this._pending.delete(windowIndex);
+        }
+    }
+
     _fetchWindow(windowIndex) {
+        if (this._broken) return Promise.resolve();
         if (this._windows.has(windowIndex) || this._pending.has(windowIndex)) {
             return this._pending.get(windowIndex) ?? Promise.resolve();
         }
@@ -112,8 +133,11 @@ export class WindowedField {
         }
 
         this.fetchCount++;
+        const controller = new AbortController();
+        const { signal } = controller;
         const promise = this._fetch(this.url, {
             headers: { Range: `bytes=${range.start}-${range.end}` },
+            signal,
         })
             .then((response) => {
                 if (!response.ok) {
@@ -132,9 +156,21 @@ export class WindowedField {
                             `(status ${response.status}, expected 206)`
                     );
                 }
+                // "bytes start-end/total": the same length check
+                // StateStore.validateColumnar does for a fully-fetched blob.
+                const total = Number(response.headers?.get?.("Content-Range")?.split("/")[1]);
+                const expectedTotal = this.totalFrames * this.bytesPerFrame;
+                if (Number.isFinite(total) && total !== expectedTotal) {
+                    this._broken = true;
+                    throw new Error(
+                        `Windowed field ${this.url} is ${total} bytes; expected ${expectedTotal} ` +
+                            `(${this.totalFrames} frames x ${this.batchCount} batches x ${this.width} float32)`
+                    );
+                }
                 return response.arrayBuffer();
             })
             .then((buffer) => {
+                if (signal.aborted) return; // superseded while the body arrived
                 const expectedBytes = range.end - range.start + 1;
                 if (buffer.byteLength !== expectedBytes) {
                     throw new Error(
@@ -149,6 +185,7 @@ export class WindowedField {
                 if (this.onLanded) this.onLanded();
             })
             .catch((error) => {
+                if (signal.aborted) return; // superseded, not failed: no backoff
                 // Non-fatal by design: the field is optional per frame, so a
                 // failed window degrades to "no arrow" rather than a broken
                 // viewer. Logged so it isn't silent.
@@ -156,10 +193,13 @@ export class WindowedField {
                 this._failedAt.set(windowIndex, Date.now());
             })
             .finally(() => {
-                this._pending.delete(windowIndex);
+                // An aborted fetch's entries may already belong to a refetch.
+                if (this._pending.get(windowIndex) === promise) this._pending.delete(windowIndex);
+                if (this._controllers.get(windowIndex) === controller) this._controllers.delete(windowIndex);
             });
 
         this._pending.set(windowIndex, promise);
+        this._controllers.set(windowIndex, controller);
         return promise;
     }
 
