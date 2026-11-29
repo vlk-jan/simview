@@ -951,6 +951,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#simview.server.SimViewServer.set_model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        set_model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#simview.server.SimViewServer.start" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1386,6 +1397,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#simview.server.SimViewServer.set_model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        set_model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#simview.server.SimViewServer.start" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1597,6 +1619,28 @@ broadcasts it separately via <code>broadcast_frame</code>.</p>
         <p>Replace the served model's episode boundaries (live mode).</p>
 <p>Re-serializes <code>/model</code> so a viewer connecting later sees them; already
 connected viewers are told separately via <code>broadcast_episodes</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="simview.server.SimViewServer.set_model" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">set_model</span>
+
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">set_model</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Replace the served model (live mode), e.g. after a body or state
+attribute appeared mid-run. Keeps batch names renamed via
+/batch-names. Already-open viewers only see it after a reload.</p>
 
 
     </div>

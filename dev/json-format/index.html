@@ -1663,6 +1663,11 @@ frames at once:</p>
   <code>null</code> for a frame with none), still plain JSON since it's ragged.</li>
 <li><strong><code>scalars</code></strong> — each blob is little-endian float32, row-major, shape <code>(T, B)</code>.</li>
 </ul>
+<p>Field and scalar blobs are float32 even when the per-frame input was plain JSON
+(<code>binary=False</code>), so the repack (on <code>save()</code> or when the server loads a legacy file)
+rounds them to ~7 significant digits; <code>times</code> stay float64. A field that loses more than
+<code>1e-3</code> that way (e.g. UTM coordinates, a wall-clock scalar) is logged once as a warning:
+subtract a local origin or start time before saving to keep the precision.</p>
 <p><code>SimulationScene.save</code> writes this layout by default; pass <code>columnar=False</code> for the
 legacy array, or <code>columnar=True</code> to fail loudly rather than fall back. Both layouts are
 read transparently by <code>SimulationScene.load</code>, <code>merge_simulation_files</code>, <code>simview

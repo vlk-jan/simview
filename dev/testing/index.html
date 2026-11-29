@@ -1400,9 +1400,13 @@ server 500s), not a substitute for unit coverage — see the comment in
 <code>windowedFields</code> and <code>embed</code> cover behavior that only shows up in a real browser
 (per-batch objects built lazily, episode navigation, a chart actually painting its
 data, range requests for a long trajectory's fields, and the embedding contract: a
-static bundle under <code>#data=</code>, <code>#ui=0</code>, <code>simview:ready</code>/<code>simview:frame</code> events). <code>playwright.config.js</code> starts two servers
-for these: one on <code>example_sim.json</code>, one on the episodic scene
-<code>make_episodic_scene.py</code> generates.</p>
+static bundle under <code>#data=</code>, <code>#ui=0</code>, <code>simview:ready</code>/<code>simview:frame</code> events), and
+<code>pointcloud</code> checks GPU resources on a DRIFT-like scene (point clouds share one geometry
+per body; <code>renderer.info.memory</code> stays flat while switching batches and color modes),
+and <code>live</code> streams from a real <code>LiveViewer</code> over uvicorn's WebSocket (frames arrive, a
+reload catches up). <code>playwright.config.js</code> starts a server per scene: <code>example_sim.json</code>,
+the scenes <code>make_episodic_scene.py</code>, <code>make_static_scene.py</code> and <code>make_pointcloud_scene.py</code>
+generate, and <code>run_live_scene.py</code>'s live stream.</p>
 <h2 id="ci">CI</h2>
 <p><code>.github/workflows/ci.yml</code> runs four independent jobs on every push/PR:</p>
 <ol>

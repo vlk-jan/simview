@@ -1213,7 +1213,55 @@
 <p>All notable changes to this project are documented in this file.</p>
 <p>The format is based on <a href="https://keepachangelog.com/en/1.1.0/">Keep a Changelog</a>,
 and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semantic Versioning</a>.</p>
-<h2 id="unreleased"><a href="https://github.com/vlk-jan/simview/compare/v7.1.0...HEAD">Unreleased</a></h2>
+<h2 id="unreleased"><a href="https://github.com/vlk-jan/simview/compare/v7.2.0...HEAD">Unreleased</a></h2>
+<h2 id="720-2026-11-29"><a href="https://github.com/vlk-jan/simview/compare/v7.1.0...v7.2.0">7.2.0</a> - 2026-11-29</h2>
+<h3 id="changed">Changed</h3>
+<ul>
+<li><code>websockets</code> is now a required dependency and <code>uvicorn&gt;=0.45</code>. Without a
+  WebSocket library uvicorn answered the live viewer's <code>/ws/states</code> with a 404,
+  so live streaming never worked on a plain install; uvicorn 0.45 is the first
+  whose WebSocket transport applies backpressure.</li>
+<li><code>merge_simulation_files</code> writes merged terrain fields as float32 blobs and
+  keeps a terrain shared by every input as one shared row (<code>isSingleton</code>),
+  instead of nested JSON lists copied per batch. A 10-file merge's model went
+  from 61 MB to 17.5 MB.</li>
+<li>The server stores and serves identical blobs once.</li>
+<li><code>/model</code> and <code>/states</code> are sent uncompressed to clients that don't accept gzip.</li>
+</ul>
+<h3 id="fixed">Fixed</h3>
+<ul>
+<li>Live: a viewer connecting once the 10,000-frame catch-up buffer was full lost
+  the frames pushed during its catch-up. Episodes marked while a viewer was
+  loading now reach it too.</li>
+<li>Live: viewers are sent to concurrently with a per-viewer timeout; a viewer
+  that stops reading is dropped and logged instead of growing server memory
+  and throttling every other viewer.</li>
+<li>Live: a body or state attribute first pushed mid-run is added to the served
+  model (with a warning to reload open tabs) instead of being silently ignored.</li>
+<li><code>encode_floats</code> packs with <code>array</code> instead of <code>struct.pack(*values)</code>, ~100x
+  faster and a tenth of the memory on long merged trajectories.</li>
+<li><code>POST /batch-names</code> no longer re-serializes the model on the event loop.</li>
+<li>A list of per-batch contact tensors is no longer nested one level too deep
+  (batches with several contacts showed none).</li>
+<li>Warnings when plain-JSON values lose precision to the float32 columnar layout,
+  and when state times go backwards.</li>
+<li>Viewer memory: a point-cloud body's batches share one geometry and material
+  (a 12-batch DRIFT scene went from 196 MB to 95 MB of JS heap), and so do
+  singleton static point clouds. Dashed polylines reuse their <code>lineDistance</code>
+  buffer, resetting point colors no longer orphans a GPU buffer, and instanced
+  meshes are disposed.</li>
+<li>Viewer frame time: contact markers re-upload only what changed, interpolated
+  playback allocates far less per tick and skips hidden batches' matrices,
+  terrain recolors only drawn batches, and terrain normal arrows are two
+  batched draw calls per batch instead of two per arrow.</li>
+<li>Clicks no longer miss instanced bodies that moved since the first raycast.</li>
+<li>Scrubbing aborts windowed-field fetches the playhead has left behind; a
+  windowed blob of the wrong size is reported instead of decoded.</li>
+<li>Smooth interpolation no longer blends poses across an episode boundary.</li>
+<li>A <code>null</code>/NaN pose hides that batch's body instead of moving it to the origin.</li>
+<li>A legacy file missing one scalar in some frames plots a gap instead of
+  failing to load.</li>
+</ul>
 <h2 id="710-2026-11-20"><a href="https://github.com/vlk-jan/simview/compare/v7.0.0...v7.1.0">7.1.0</a> - 2026-11-20</h2>
 <h3 id="added">Added</h3>
 <ul>
@@ -1222,13 +1270,13 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   per-frame states. <code>simview --save-merged</code> and the server's merge use it;
   the default still returns the per-frame list.</li>
 </ul>
-<h3 id="changed">Changed</h3>
+<h3 id="changed_1">Changed</h3>
 <ul>
 <li>Static bundles give republished blobs fresh IDs past the existing ones, so
   an update never overwrites a blob the live <code>model.json</code>/<code>states.json</code> still
   reference. Blobs left over from earlier publishes are deleted afterwards.</li>
 </ul>
-<h3 id="fixed">Fixed</h3>
+<h3 id="fixed_1">Fixed</h3>
 <ul>
 <li><code>SimulationScene.save</code>, <code>save_static</code> and <code>--save-merged</code> write through a
   temporary file and replace the target only once it is complete, so a
@@ -1273,7 +1321,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   <code>--camera top</code>, <code>--track BODY</code>, <code>--batch</code>, <code>--terrain-color</code>, <code>--hide-ui</code>.</li>
 <li>Docs: "Scripts &amp; Coding Agents" page with output shapes and a DRIFT recipe.</li>
 </ul>
-<h3 id="changed_1">Changed</h3>
+<h3 id="changed_2">Changed</h3>
 <ul>
 <li>A single-frame scene's playback bar shows only the screenshot button and the
   format select, which then picks the screenshot's image type (PNG, JPG or
@@ -1287,13 +1335,13 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   <code>--json</code> is single-line. <code>--area --csv</code> without <code>--full</code> is one row per
   layer. Scripts reading the grids must add <code>--full</code>.</li>
 </ul>
-<h3 id="fixed_1">Fixed</h3>
+<h3 id="fixed_2">Fixed</h3>
 <ul>
 <li>Every command exits quietly when its output pipe closes early (e.g.
   <code>| head</code>) instead of printing a <code>BrokenPipeError</code> traceback.</li>
 </ul>
 <h2 id="641-2026-11-02"><a href="https://github.com/vlk-jan/simview/compare/v6.4.0...v6.4.1">6.4.1</a> - 2026-11-02</h2>
-<h3 id="changed_2">Changed</h3>
+<h3 id="changed_3">Changed</h3>
 <ul>
 <li>Terrain property layers are no longer downloaded with the scene. Each is
   fetched the first time it's needed: picking its color mode, diffing it,
@@ -1305,7 +1353,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   rebinding; open the viewer by IP (e.g. <code>http://10.0.0.5:5420</code>), not by
   hostname.</li>
 </ul>
-<h3 id="fixed_2">Fixed</h3>
+<h3 id="fixed_3">Fixed</h3>
 <ul>
 <li>A terrain saved with <code>create_terrain(compute_normals=False)</code> draws its
   "normals" arrows from the normals the viewer computes for shading, instead
@@ -1349,12 +1397,12 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   similarity click recolor every point cloud with the same point count.</li>
 <li>Hovering a control in the Controls panel shows a short description of it.</li>
 </ul>
-<h3 id="changed_3">Changed</h3>
+<h3 id="changed_4">Changed</h3>
 <ul>
 <li>Recoloring a point cloud by similarity samples a colormap lookup table instead of
   calling the colormap per point: about 2x faster (200k points: 19 -&gt; 9 ms).</li>
 </ul>
-<h3 id="fixed_3">Fixed</h3>
+<h3 id="fixed_4">Fixed</h3>
 <ul>
 <li>The terrain legend is hidden together with the terrain surface.</li>
 <li>A static scene (no body trajectories) no longer gets an empty Analysis panel or
@@ -1364,7 +1412,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   that half.</li>
 </ul>
 <h2 id="631-2026-10-25"><a href="https://github.com/vlk-jan/simview/compare/v6.3.0...v6.3.1">6.3.1</a> - 2026-10-25</h2>
-<h3 id="changed_4">Changed</h3>
+<h3 id="changed_5">Changed</h3>
 <ul>
 <li>Viewer load and idle cost, measured in headless Chromium (software GL) on
   generated 64-env (5000 frames) and 512-env (500 frames) recordings:</li>
@@ -1387,7 +1435,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
     frame throttle no longer drops frames to timestamp jitter.</li>
 </ul>
 <h2 id="630-2026-10-22"><a href="https://github.com/vlk-jan/simview/compare/v6.2.3...v6.3.0">6.3.0</a> - 2026-10-22</h2>
-<h3 id="fixed_4">Fixed</h3>
+<h3 id="fixed_5">Fixed</h3>
 <ul>
 <li>The Terrain profile panel now keeps updating during live streaming: it
   previously froze at the frame it was opened on (the panel had no hook for
@@ -1404,7 +1452,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   protection the scene model already had (a later <code>save()</code> of that dict would
   have written dead references).</li>
 </ul>
-<h3 id="changed_5">Changed</h3>
+<h3 id="changed_6">Changed</h3>
 <ul>
 <li><code>simview merge</code>'s <code>--save-merged</code> now writes the compact columnar states
   layout (same as <code>SimulationScene.save</code>), instead of the legacy per-frame
@@ -1454,7 +1502,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
 <li>The JavaScript-error splash screen inserted the error message and URL as raw
   HTML; they are now rendered as plain text.</li>
 </ul>
-<h3 id="fixed_5">Fixed</h3>
+<h3 id="fixed_6">Fixed</h3>
 <ul>
 <li>The point-similarity legend is now shown in scenes without terrain.
   Previously it was hidden there, so a recolored point cloud had no legend.</li>
@@ -1495,7 +1543,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   anyio 4.13.0 → 4.14.2, idna 3.11 → 3.20.</li>
 </ul>
 <h2 id="621-2026-10-19"><a href="https://github.com/vlk-jan/simview/compare/v6.2.0...v6.2.1">6.2.1</a> - 2026-10-19</h2>
-<h3 id="changed_6">Changed</h3>
+<h3 id="changed_7">Changed</h3>
 <ul>
 <li>Terrain geometry is built directly into typed arrays instead of through
   <code>THREE.PlaneGeometry</code>, and surface colours come from a sampled colormap
@@ -1549,7 +1597,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
 <li><code>simview static-viewer DIR</code> copies the viewer page (<code>index.html</code> + <code>static/</code>) to
   <code>DIR</code>, so a site can host it as plain files next to <code>save_static()</code> bundles.</li>
 </ul>
-<h3 id="changed_7">Changed</h3>
+<h3 id="changed_8">Changed</h3>
 <ul>
 <li><code>SimViewModel.from_dict</code> no longer requires <code>dt</code>, <code>collapse</code> or <code>staticObjects</code>
   (matching the viewer and the format doc); a wrong-length <code>batchNames</code> is warned
@@ -1564,7 +1612,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
 <li>Video recording stops after exactly one loop of content at any playback speed.</li>
 <li>A view-link hash change only pauses playback when it carries <code>t</code>.</li>
 </ul>
-<h3 id="fixed_6">Fixed</h3>
+<h3 id="fixed_7">Fixed</h3>
 <ul>
 <li><code>save()</code> wrote <code>availableAttributes</code> in <code>set</code> order (hash-randomised per process),
   so identical scenes saved in two processes could fail to merge with "defines
@@ -1645,12 +1693,12 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   OrbitControls; terrain and static-object disposal release their GPU resources.</li>
 </ul>
 <h2 id="612-2026-10-08"><a href="https://github.com/vlk-jan/simview/compare/v6.1.1...v6.1.2">6.1.2</a> - 2026-10-08</h2>
-<h3 id="changed_8">Changed</h3>
+<h3 id="changed_9">Changed</h3>
 <ul>
 <li>The scalar plotter draws each series over the whole timeline, with a vertical line
   at the current playback time, instead of only the part played so far.</li>
 </ul>
-<h3 id="fixed_7">Fixed</h3>
+<h3 id="fixed_8">Fixed</h3>
 <ul>
 <li>A scalar series with NaN samples (gaps in its source) no longer plots as an empty
   chart: the y range is taken over finite values and the gaps are drawn as breaks.</li>
@@ -1667,7 +1715,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   setup from one page load to the next. They are named keys, not flag bits: an absent
   key leaves the viewer's current setting alone, and old <code>v=1</code> links decode unchanged.</li>
 </ul>
-<h3 id="fixed_8">Fixed</h3>
+<h3 id="fixed_9">Fixed</h3>
 <ul>
 <li><code>AnimationController.setSpeed()</code> keeps the playback bar's speed dropdown in sync.</li>
 <li>The scalar plotter no longer warns "Invalid end index" while the Analysis panel is
@@ -1701,7 +1749,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   toggles such as <code>pointCloudsVisible</code>, open or closed options folders, the Body
   States window, and whole panels hidden -- stored as <code>viewerDefaults</code> in the model.</li>
 </ul>
-<h3 id="fixed_9">Fixed</h3>
+<h3 id="fixed_10">Fixed</h3>
 <ul>
 <li>Keyboard shortcuts (playback, visualization toggles, terrain probe) no longer fire
   while typing in a text input, textarea, select or contentEditable element, and the
@@ -1725,7 +1773,7 @@ and this project adheres to <a href="https://semver.org/spec/v2.0.0.html">Semant
   catch-up replays at most the most recent 10,000 frames.</li>
 </ul>
 <h2 id="601-2026-10-05"><a href="https://github.com/vlk-jan/simview/compare/v6.0.0...v6.0.1">6.0.1</a> - 2026-10-05</h2>
-<h3 id="fixed_10">Fixed</h3>
+<h3 id="fixed_11">Fixed</h3>
 <ul>
 <li><strong>The 3D view now resizes with the browser window.</strong> The canvas kept the size it
   had when the page loaded while the panels and charts reflowed, so after a resize
@@ -1759,7 +1807,7 @@ redundant Python authoring entry points were removed, listed below.</p>
 <li><strong>The 71 matplotlib colormaps the viewer never offered</strong> from <code>js-colormaps.js</code>.
   Every map in the colormap dropdown is unchanged.</li>
 </ul>
-<h3 id="changed_9">Changed</h3>
+<h3 id="changed_10">Changed</h3>
 <ul>
 <li><strong><code>ViewerHandle</code> is now the background server itself</strong> (<code>simview.server.ViewerHandle</code>).
   <code>scene.show()</code>, <code>LiveViewer</code> and <code>simview render</code> share it instead of three
@@ -1773,7 +1821,7 @@ redundant Python authoring entry points were removed, listed below.</p>
   <code>&lt;details&gt;</code>. Collapsed, Body states and Analysis now have the same height and
   centring.</li>
 </ul>
-<h3 id="fixed_11">Fixed</h3>
+<h3 id="fixed_12">Fixed</h3>
 <ul>
 <li><strong>Keyboard shortcuts no longer cancel themselves out after a model reload.</strong> The
   controls' keydown listener was never removed, so each reload added another and
@@ -1791,7 +1839,7 @@ redundant Python authoring entry points were removed, listed below.</p>
   <code>URLSearchParams</code>, and existing share links still work.</li>
 </ul>
 <h2 id="511-2026-10-01"><a href="https://github.com/vlk-jan/simview/compare/v5.1.0...v5.1.1">5.1.1</a> - 2026-10-01</h2>
-<h3 id="fixed_12">Fixed</h3>
+<h3 id="fixed_13">Fixed</h3>
 <ul>
 <li><strong>SimView's button and select styles no longer leak into pages that embed the
   viewer.</strong> 5.1.0 styled every <code>button</code> and <code>select</code> on the page, including a
@@ -1808,7 +1856,7 @@ redundant Python authoring entry points were removed, listed below.</p>
   contacts (contacts keep the key when present); the label reads "Show Point
   Clouds (C)" when the key applies.</li>
 </ul>
-<h3 id="changed_10">Changed</h3>
+<h3 id="changed_11">Changed</h3>
 <ul>
 <li><strong>Viewer UI restyled in Catppuccin Mocha.</strong> Every panel (Analysis, Body states,
   Batches, legends, playback bar, and now the lil-gui Controls panel, which floats
@@ -1826,7 +1874,7 @@ redundant Python authoring entry points were removed, listed below.</p>
   between them.</li>
 <li>The live demo shows a new scene: GT vs prediction on helhest sample 774.</li>
 </ul>
-<h3 id="fixed_13">Fixed</h3>
+<h3 id="fixed_14">Fixed</h3>
 <ul>
 <li><strong>Stateless point clouds no longer show up as trackable bodies.</strong> A point cloud
   with no per-frame states (a static prop) is now left out of the Analysis tab's
@@ -1865,7 +1913,7 @@ versa, and authoring code needs no edits.</p>
   in plain <code>torch</code>, which <code>model.py</code> already requires. If your own code imports
   <code>einops</code> while relying on <code>simview[authoring]</code> to install it, declare it yourself.</li>
 </ul>
-<h3 id="changed_11">Changed</h3>
+<h3 id="changed_12">Changed</h3>
 <ul>
 <li><strong>The CLI now uses real argparse subcommands.</strong> Every documented invocation is
   unchanged — <code>simview info &lt;file&gt;</code>, <code>simview diff &lt;file&gt; --batches 0 1</code>,
@@ -1905,7 +1953,7 @@ versa, and authoring code needs no edits.</p>
   bodies. Point clouds are no longer governed by Body Visualization Mode (see below),
   so this is how they are hidden and shown.</li>
 </ul>
-<h3 id="fixed_14">Fixed</h3>
+<h3 id="fixed_15">Fixed</h3>
 <ul>
 <li><strong>Mesh bodies no longer disappear once a run travels away from where it started.</strong>
   Bodies are drawn as instanced meshes positioned per instance, and THREE caches an
@@ -1954,7 +2002,7 @@ versa, and authoring code needs no edits.</p>
 <li>Each Error Metrics readout is prefixed with a swatch in its plot series color, so the
   readout doubles as a legend for the curves below it.</li>
 </ul>
-<h3 id="fixed_15">Fixed</h3>
+<h3 id="fixed_16">Fixed</h3>
 <ul>
 <li>Nested fields in the Scene Info panel now start collapsed. A scene with rich metadata
   used to expand every nested key at once, burying the top-level entries.</li>
@@ -1994,7 +2042,7 @@ versa, and authoring code needs no edits.</p>
   resident, since trails, error metrics, the terrain profile and the scalar plots all
   walk the entire trajectory.</li>
 </ul>
-<h3 id="changed_12">Changed</h3>
+<h3 id="changed_13">Changed</h3>
 <ul>
 <li><code>SimulationScene.save()</code> writes columnar <code>states</code> by default. Files stay readable
   by <code>load</code>, <code>merge_simulation_files</code>, <code>simview info</code>/<code>diff</code>/<code>terrain</code> and the viewer
@@ -2006,7 +2054,7 @@ versa, and authoring code needs no edits.</p>
   length, so files written by older versions (which broadcast the singleton) keep
   working; a mixed terrain still broadcasts its shared fields.</li>
 </ul>
-<h3 id="fixed_16">Fixed</h3>
+<h3 id="fixed_17">Fixed</h3>
 <ul>
 <li><code>LiveViewer.push_state</code> no longer blocks the simulation loop on a slow or hung viewer
   tab (up to 5 s per frame before). Frames go through a bounded queue drained by a
@@ -2089,7 +2137,7 @@ versa, and authoring code needs no edits.</p>
   location, computed client-side — a new "similarity" Point Color Mode for point
   clouds and "features" terrain color mode, both with a matching colormap legend.</li>
 </ul>
-<h3 id="fixed_17">Fixed</h3>
+<h3 id="fixed_18">Fixed</h3>
 <ul>
 <li>Clicking now only recolors a point cloud/terrain by similarity when the matching
   mode is already selected from its dropdown; otherwise it's an ordinary selection,
@@ -2129,7 +2177,7 @@ versa, and authoring code needs no edits.</p>
   distinct from the usage/parse-error exit 1, so scripts and CI can use an
   exported scene as a regression tripwire.</li>
 </ul>
-<h3 id="fixed_18">Fixed</h3>
+<h3 id="fixed_19">Fixed</h3>
 <ul>
 <li>Focusing a batch while a Scalars plot was open threw
   <code>s.stroke is not a function</code> on the next redraw (uPlot expects
@@ -2158,7 +2206,7 @@ versa, and authoring code needs no edits.</p>
   developer guide, published to GitHub Pages. <code>README.md</code> is trimmed to a
   landing page that links to it.</li>
 </ul>
-<h3 id="changed_13">Changed</h3>
+<h3 id="changed_14">Changed</h3>
 <ul>
 <li>The Error Metrics panel auto-selects a sensible Batch A/B default from
   batch names (e.g. ground-truth vs. post-adaptation) instead of always
@@ -2180,7 +2228,7 @@ versa, and authoring code needs no edits.</p>
 <li><code>--csv</code> output for <code>simview diff</code> and <code>simview terrain</code>, alongside the
   existing <code>--json</code>.</li>
 </ul>
-<h3 id="changed_14">Changed</h3>
+<h3 id="changed_15">Changed</h3>
 <ul>
 <li>Only emit uvicorn's access log when running in debug mode.</li>
 </ul>
@@ -2191,7 +2239,7 @@ versa, and authoring code needs no edits.</p>
 <li>Test against Python 3.14 in CI and advertise it in the package classifiers.</li>
 <li>Dependabot configuration for GitHub Actions, npm, and Python dependencies.</li>
 </ul>
-<h3 id="changed_15">Changed</h3>
+<h3 id="changed_16">Changed</h3>
 <ul>
 <li>Bump the PyPI development-status classifier to <code>5 - Production/Stable</code>.</li>
 <li>Use uvicorn's modern sansio websocket implementation for the live server when
@@ -2209,13 +2257,13 @@ versa, and authoring code needs no edits.</p>
   hash so a view can be restored or handed off.</li>
 <li>Single-frame PNG screenshot export.</li>
 </ul>
-<h3 id="changed_16">Changed</h3>
+<h3 id="changed_17">Changed</h3>
 <ul>
 <li>Prepare packaging for PyPI publishing (metadata, build, publish workflow).</li>
 <li>Replace CCapture with the browser-native <code>MediaRecorder</code> for video recording,
   covered by an e2e test.</li>
 </ul>
-<h3 id="fixed_19">Fixed</h3>
+<h3 id="fixed_20">Fixed</h3>
 <ul>
 <li>Unblock CI: guard the optional <code>numpy</code> import and add <code>--no-launch</code> to
   <code>example.py</code>.</li>
@@ -2230,14 +2278,14 @@ versa, and authoring code needs no edits.</p>
 <li>Smooth interpolated playback (position lerp + quaternion slerp) with a toggle.</li>
 <li>Error-metric summary stats and CSV export in the analysis panel.</li>
 </ul>
-<h3 id="changed_17">Changed</h3>
+<h3 id="changed_18">Changed</h3>
 <ul>
 <li>Vendor three.js and chroma-js locally so the viewer works fully offline.</li>
 <li>Serve states as per-body whole-trajectory binary columns ("v4" columnar
   repack), backed by a <code>Float32Array</code> <code>StateStore</code>, for much cheaper playback of
   long recordings.</li>
 </ul>
-<h3 id="fixed_20">Fixed</h3>
+<h3 id="fixed_21">Fixed</h3>
 <ul>
 <li>Binary-search seek for non-uniform timelines, parallel blob fetches, and
   versioned immutable blob URLs.</li>

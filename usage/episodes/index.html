@@ -1347,7 +1347,10 @@ scalars per episode instead of only over the whole run.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">scene</span><span class="o">.</span><span class="n">mark_episode</span><span class="p">(</span><span class="n">label</span><span class="o">=</span><span class="s2">&quot;after reset&quot;</span><span class="p">,</span> <span class="n">start_index</span><span class="o">=</span><span class="mi">1500</span><span class="p">)</span>
 </span></code></pre></div>
 <p>Episode starts must be strictly increasing; a repeated or out-of-order index
-raises <code>ValueError</code>. Labels are optional — an unlabelled episode is shown as
+raises <code>ValueError</code>. State <code>time</code>s must keep increasing across episodes too
+(offset each episode's times rather than restarting them at 0): the viewer
+seeks by time, so a timeline that goes backwards leaves frames unreachable,
+and <code>add_state</code>/<code>add_trajectory</code> log a warning the first time it happens. Labels are optional — an unlabelled episode is shown as
 "Episode N".</p>
 <h2 id="in-the-viewer">In the viewer</h2>
 <p>For a scene that declares episodes, the playback bar gains:</p>
