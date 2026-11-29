@@ -12,6 +12,15 @@ import {
 import { colormapLUT, getCallableFromColorMapName, NO_DATA_COLOR } from "./colormap.js";
 import { cosineSimilarityToQuery } from "./similarity.js";
 
+// Optional per-batch 3-vector state fields (see updateState).
+const VECTOR_ATTRS = ["velocity", "angularVelocity", "force", "torque"];
+
+function sameIndices(a, b) {
+    if (a.length !== b.length) return false;
+    for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false;
+    return true;
+}
+
 export class Body {
     constructor(bodyData, app) {
         this.app = app;
@@ -56,8 +65,7 @@ export class Body {
         this.attributeStorage = new Map();
         this.attributeUpdaters = new Map();
 
-        const vectorAttrs = ["velocity", "angularVelocity", "force", "torque"];
-        vectorAttrs.forEach(attr => {
+        VECTOR_ATTRS.forEach(attr => {
             this.attributeStorage.set(attr, Array(this.simBatches).fill().map(() => new THREE.Vector3()));
             this.attributeUpdaters.set(attr, (data, batchIndex) => this.updateBodyVector(attr, data, batchIndex));
         });
@@ -82,6 +90,8 @@ export class Body {
         this.bodyVectors = [];
         this.contactPoints = [];
         this.contactPointSizes = [];
+        // Per batch, the contact indices currently lit (see updateContactPointsVisibility).
+        this._litContacts = [];
         // A point cloud is its own kind of object rather than a body drawn
         // "as points", so it stays out of Body Visualization Mode entirely --
         // "none" included -- and follows setPointCloudsVisible instead.
@@ -458,22 +468,25 @@ export class Body {
     }
 
     // Builds this batch's point cloud, if the body has one and it hasn't been
-    // built yet. A point cloud can't be instanced (each batch needs its own
-    // per-point colors for similarity recoloring), so these are exactly the
-    // objects worth not creating for batches nobody looks at.
+    // built yet. Every batch shows the same points in the same colors, so all
+    // batches share one geometry and material; each batch still gets its own
+    // THREE.Points for its pose, visibility and raycast userData.
     #ensurePointsForBatch(batchIndex) {
         const pointsRep = this.representations["points"];
         if (!Array.isArray(pointsRep) || pointsRep[batchIndex]) return;
         const source = this._pointsSource;
         if (!source) return;
 
-        const points = createPoints(
-            source.geometry,
-            source.config,
-            true,
-            // A batch built after a recolor (layer, similarity) matches the others.
-            this.shownPointColors ?? this.pointColors
-        );
+        const shared = pointsRep.find(Boolean);
+        const points = shared
+            ? new THREE.Points(shared.geometry, shared.material)
+            : createPoints(
+                  source.geometry,
+                  source.config,
+                  true,
+                  // Built after a recolor (layer, similarity) it matches that.
+                  this.shownPointColors ?? this.pointColors
+              );
         if (!points) return;
         points.visible = this.#pointsVisible();
         // Lets InteractionController resolve a raycast hit back to this
@@ -490,15 +503,19 @@ export class Body {
 
         const contactPoints = createContactPoints(source, BODY_CONFIG.contactPoints);
         if (!contactPoints) return;
-        const pointCount = source.length;
-        this.contactPointSizes[batchIndex] = new Float32Array(pointCount).fill(0);
-        contactPoints.geometry.setAttribute(
-            "size",
-            new THREE.Float32BufferAttribute(this.contactPointSizes[batchIndex], 1)
+        const sizeAttribute = new THREE.Float32BufferAttribute(
+            new Float32Array(contactPoints.geometry.getAttribute("position").count),
+            1
         );
+        contactPoints.geometry.setAttribute("size", sizeAttribute);
+        // The attribute's own array, so updates write straight into it.
+        this.contactPointSizes[batchIndex] = sizeAttribute.array;
+        this._litContacts[batchIndex] = [];
         contactPoints.visible = this.app.uiState.attributeVisible.contacts || false;
         this.group.add(contactPoints);
         this.contactPoints[batchIndex] = contactPoints;
+        // Light whatever this batch's current frame already has.
+        this.updateContactPointsVisibility(this.attributeStorage.get("contacts")[batchIndex], batchIndex);
     }
 
     // Returns [] for "points" (the per-batch Points objects are built lazily
@@ -557,8 +574,11 @@ export class Body {
         this._contactPointsSource = points;
     }
 
-    updateAllInstances() {
+    // `visibleOnly`: per-frame updates skip hidden batches, whose instances
+    // stay collapsed until refreshBatchVisibility recomposes them all.
+    updateAllInstances(visibleOnly = false) {
         for (let i = 0; i < this.simBatches; i++) {
+            if (visibleOnly && !this.#isBatchVisible(i)) continue;
             this.updateInstanceMatrix(i);
         }
         // Set needsUpdate only once after all matrices are updated
@@ -593,11 +613,17 @@ export class Body {
 
         // One InstancedMesh covers every batch in a single draw call, so a
         // hidden batch is collapsed to zero scale (there's no per-instance
-        // visibility flag) rather than being removed.
-        const scale = this.#isBatchVisible(batchIndex)
-            ? this._unitScale
-            : this._zeroScale;
-        this._matrix.compose(this._worldPos, quaternion, scale);
+        // visibility flag) rather than being removed. So is a non-finite
+        // (NaN) pose, at the origin: a NaN matrix would also poison the
+        // bounding sphere every batch's raycast is tested against.
+        if (!this.#poseFinite(batchIndex)) {
+            this._matrix.makeScale(0, 0, 0);
+        } else {
+            const scale = this.#isBatchVisible(batchIndex)
+                ? this._unitScale
+                : this._zeroScale;
+            this._matrix.compose(this._worldPos, quaternion, scale);
+        }
 
         // Update InstancedMesh instances without setting needsUpdate yet
         if (this.representations["mesh"] instanceof THREE.InstancedMesh) {
@@ -628,6 +654,12 @@ export class Body {
         }
     }
 
+    #poseFinite(batchIndex) {
+        const p = this.positions[batchIndex];
+        const q = this.quaternions[batchIndex];
+        return Number.isFinite(p.x + p.y + p.z + q.x + q.y + q.z + q.w);
+    }
+
     updateAttribute(attr, data, batchIndex) {
         if (!this.attributeStorage.has(attr) || batchIndex >= this.simBatches)
             return;
@@ -647,29 +679,20 @@ export class Body {
         // Update from bodyTransform (combined position + orientation [w,x,y,z])
         if (bodyState.bodyTransform) {
             const transformData = bodyState.bodyTransform;
-            const applyTransform = (t, i) => {
-                if (t.length >= 7) {
-                    this.positions[i].set(t[0], t[1], t[2]);
-                    // Three.js set() takes (x, y, z, w)
-                    this.quaternions[i].set(t[4], t[5], t[6], t[3]);
-                    this.rotations[i].setFromQuaternion(this.quaternions[i]);
-                }
-            };
             if (Array.isArray(transformData[0])) {
                 for (let i = 0; i < Math.min(this.simBatches, transformData.length); i++) {
-                    applyTransform(transformData[i], i);
+                    this.#applyTransform(transformData[i], i);
                 }
             } else {
-                applyTransform(transformData, 0);
+                this.#applyTransform(transformData, 0);
             }
         }
 
         // Update vector attributes (velocity, angularVelocity, force, torque). Each
         // is provided directly under its own key, batched or single like bodyTransform.
-        const vectorAttrs = ["velocity", "angularVelocity", "force", "torque"];
-        vectorAttrs.forEach((attr) => {
+        for (const attr of VECTOR_ATTRS) {
             const data = bodyState[attr];
-            if (!data) return;
+            if (!data) continue;
             if (Array.isArray(data[0])) {
                 for (let i = 0; i < Math.min(this.simBatches, data.length); i++) {
                     this.updateAttribute(attr, data[i], i);
@@ -677,7 +700,7 @@ export class Body {
             } else {
                 this.updateAttribute(attr, data, 0);
             }
-        });
+        }
 
         // Batches with no contacts this frame (columnar `null`, absent key, or
         // beyond a short/empty array) are cleared, otherwise the previous
@@ -689,12 +712,20 @@ export class Body {
             else if (storage[i].length) this.updateAttribute("contacts", [], i);
         }
 
-        // Finally update all instance matrices in one go
-        this.updateAllInstances();
+        // Finally update the drawn batches' instance matrices in one go
+        this.updateAllInstances(true);
 
         if (this.trails.length > 0 && this.app.animationController) {
             this.updateTrails(this.app.animationController.currentStateIndex);
         }
+    }
+
+    #applyTransform(t, i) {
+        if (t.length < 7) return;
+        this.positions[i].set(t[0], t[1], t[2]);
+        // Three.js set() takes (x, y, z, w)
+        this.quaternions[i].set(t[4], t[5], t[6], t[3]);
+        this.rotations[i].setFromQuaternion(this.quaternions[i]);
     }
 
     initializeBodyVectors(batchGroup, vectorConfigs, batchIndex) {
@@ -733,21 +764,29 @@ export class Body {
         arrow.setLength(length, headLength, headWidth);
     }
 
+    // Lights this batch's contact markers. Runs every frame, so it touches
+    // (and re-uploads) only the markers that changed since the last call.
     updateContactPointsVisibility(contactIndices, batchIndex) {
-        if (!this.contactPoints[batchIndex] || !this.contactPointSizes[batchIndex])
-            return;
-        this.contactPointSizes[batchIndex].fill(0);
-        if (Array.isArray(contactIndices)) {
-            contactIndices.forEach((index) => {
-                if (index >= 0 && index < this.contactPointSizes[batchIndex].length) {
-                    this.contactPointSizes[batchIndex][index] =
-                        BODY_CONFIG.contactPoints.size;
-                }
-            });
-        }
-        const sizeAttribute =
-            this.contactPoints[batchIndex].geometry.getAttribute("size");
-        sizeAttribute.array = this.contactPointSizes[batchIndex];
+        const sizes = this.contactPointSizes[batchIndex];
+        if (!this.contactPoints[batchIndex] || !sizes) return;
+        const next = Array.isArray(contactIndices) ? contactIndices : [];
+        const prev = this._litContacts[batchIndex];
+        if (sameIndices(prev, next)) return;
+
+        let lo = Infinity;
+        let hi = -Infinity;
+        const set = (index, size) => {
+            if (!(index >= 0 && index < sizes.length)) return;
+            sizes[index] = size;
+            lo = Math.min(lo, index);
+            hi = Math.max(hi, index);
+        };
+        for (const index of prev) set(index, 0);
+        for (const index of next) set(index, BODY_CONFIG.contactPoints.size);
+        this._litContacts[batchIndex] = next.slice();
+        if (hi < lo) return;
+        const sizeAttribute = this.contactPoints[batchIndex].geometry.getAttribute("size");
+        sizeAttribute.addUpdateRange(lo, hi - lo + 1);
         sizeAttribute.needsUpdate = true;
     }
 
@@ -766,27 +805,26 @@ export class Body {
         }
     }
 
-    // Pushes a flat (N*3) RGB array into every batch's points geometry,
-    // allocating the "color" BufferAttribute (and enabling vertexColors) on
-    // first use -- mirrors Terrain.js's per-vertex color update pattern,
-    // just targeting THREE.Points/PointsMaterial instead of Mesh/MeshPhongMaterial.
+    // Pushes a flat (N*3) RGB array into the points geometry every batch
+    // shares (see #ensurePointsForBatch), allocating the "color"
+    // BufferAttribute on first use and enabling vertexColors -- mirrors
+    // Terrain.js's per-vertex color update pattern, just targeting
+    // THREE.Points/PointsMaterial instead of Mesh/MeshPhongMaterial.
     setPointColors(colorsFlat) {
         this.shownPointColors = colorsFlat;
-        for (const points of this.representations.points ?? []) {
-            if (!points) continue;
-            let attr = points.geometry.getAttribute("color");
-            if (!attr) {
-                attr = new THREE.Float32BufferAttribute(
-                    new Float32Array(colorsFlat.length),
-                    3
-                );
-                points.geometry.setAttribute("color", attr);
-                points.material.vertexColors = true;
-                points.material.needsUpdate = true;
-            }
-            attr.array.set(colorsFlat);
-            attr.needsUpdate = true;
+        const points = this.representations.points?.find?.(Boolean);
+        if (!points) return;
+        let attr = points.geometry.getAttribute("color");
+        if (!attr) {
+            attr = new THREE.Float32BufferAttribute(new Float32Array(colorsFlat.length), 3);
+            points.geometry.setAttribute("color", attr);
         }
+        if (!points.material.vertexColors) {
+            points.material.vertexColors = true;
+            points.material.needsUpdate = true;
+        }
+        attr.array.set(colorsFlat);
+        attr.needsUpdate = true;
     }
 
     // Recolors every point by cosine similarity (in the shipped top-K
@@ -850,11 +888,11 @@ export class Body {
         if (this.pointColors) {
             this.setPointColors(this.pointColors);
         } else {
-            // Undo setPointColors' first-use allocation (createPoints without colors).
+            // Back to uncolored points. The color attribute stays for the
+            // next recolor: deleting it would orphan its GPU buffer.
             this.shownPointColors = null;
-            for (const points of this.representations.points ?? []) {
-                if (!points) continue;
-                points.geometry.deleteAttribute("color");
+            const points = this.representations.points?.find?.(Boolean);
+            if (points?.material.vertexColors) {
                 points.material.vertexColors = false;
                 points.material.needsUpdate = true;
             }
@@ -914,14 +952,21 @@ export class Body {
     dispose() {
         if (this.group && this.group.parent) {
             this.group.parent.remove(this.group);
+            // Mesh/wireframe share one geometry, and every batch's points one
+            // geometry and material, so dedupe before disposing.
+            const geometries = new Set();
+            const materials = new Set();
             this.group.traverse((child) => {
-                if (child.geometry) child.geometry.dispose();
+                if (child.isInstancedMesh) child.dispose(); // frees its instanceMatrix buffer
+                if (child.geometry) geometries.add(child.geometry);
                 if (child.material) {
-                    Array.isArray(child.material)
-                        ? child.material.forEach(disposeMaterial)
-                        : disposeMaterial(child.material);
+                    (Array.isArray(child.material) ? child.material : [child.material]).forEach(
+                        (m) => materials.add(m)
+                    );
                 }
             });
+            geometries.forEach((g) => g.dispose());
+            materials.forEach(disposeMaterial);
         }
         this.group = null;
         this.batchGroups = [];

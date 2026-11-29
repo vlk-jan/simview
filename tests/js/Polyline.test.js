@@ -60,3 +60,38 @@ describe("Polyline", () => {
         expect(p.group.visible).toBe(false);
     });
 });
+
+describe("Polyline per-frame updates", () => {
+    const frames = new Float32Array([
+        0, 0, 0, 3, 4, 0, NaN, NaN, NaN, // frame 0 batch 0
+        0, 0, 0, 1, 0, 0, 1, 1, 0, // frame 0 batch 1
+        0, 0, 0, 0, 2, 0, 0, 2, 2, // frame 1 batch 0
+        0, 0, 0, 0, 0, 1, NaN, NaN, NaN, // frame 1 batch 1
+    ]);
+
+    it("refills preallocated attributes instead of allocating new ones", () => {
+        const p = new Polyline({ name: "plan", frames, maxVertices: 3, dashed: true }, fakeApp(2));
+        const { position, lineDistance } = p.lines[0].geometry.attributes;
+        p.update(0);
+        p.update(1);
+        expect(p.lines[0].geometry.attributes.position).toBe(position);
+        expect(p.lines[0].geometry.attributes.lineDistance).toBe(lineDistance);
+        expect(Array.from(lineDistance.array)).toEqual([0, 2, 4]);
+        p.update(0);
+        expect(Array.from(lineDistance.array)).toEqual([0, 5, 5]); // padding repeats the last vertex
+    });
+
+    it("skips an unchanged frame and hidden batches, catching those up when shown", () => {
+        const hidden = new Set([1]);
+        const p = new Polyline({ name: "plan", frames, maxVertices: 3 }, fakeApp(2, hidden));
+        p.update(1);
+        const v0 = p.lines[0].geometry.attributes.position.version;
+        const v1 = p.lines[1].geometry.attributes.position.version;
+        p.update(1);
+        expect(p.lines[0].geometry.attributes.position.version).toBe(v0);
+        expect(p.lines[1].geometry.attributes.position.version).toBe(v1); // hidden: untouched
+        hidden.delete(1);
+        p.refreshBatchVisibility();
+        expect(p.lines[1].geometry.drawRange.count).toBe(2);
+    });
+});

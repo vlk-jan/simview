@@ -13,6 +13,10 @@ export class Terrain {
     // SimView.deferTerrainPropertyBlobs) and their in-flight/settled fetches.
     #propertyLoaders = new Map();
     #propertyLoads = new Map();
+    // Hidden batches a recolor skipped; recolored once shown (#recolor).
+    #staleColors = new Set();
+    // Shared by every batch's normal arrows (#createNormalVectors).
+    #normalParts = null;
 
     constructor(terrainData, app) {
         this.app = app; // Store reference to app for accessing batch manager
@@ -250,8 +254,8 @@ export class Terrain {
             wireframeMesh.raycast = () => {};
             batchGroup.add(wireframeMesh);
 
-            // Filled on first use: 121 ArrowHelpers (3 objects each) per
-            // batch made up ~99% of a 512-env scene while hidden.
+            // Filled on first use (#ensureNormals): even batched, 512 envs'
+            // worth of arrows nobody has asked for are wasted work.
             const surfaceNormals = new THREE.Group();
             surfaceNormals.name = "normals";
             surfaceNormals.visible =
@@ -289,6 +293,9 @@ export class Terrain {
             if (!batchGroup) continue;
             batchGroup.visible = batchManager.isBatchVisible(i);
             if (showNormals && batchGroup.visible) this.#ensureNormals(i);
+            if (batchGroup.visible && this.#staleColors.has(i)) {
+                this.#recolorBatch(i, getCallableFromColorMapName(this.app.uiState.terrainColorMap));
+            }
         }
     }
 
@@ -478,8 +485,11 @@ export class Terrain {
         return geometry;
     }
 
-    // Returns a THREE.Group of ArrowHelpers sampling `normals` (flat or
+    // Returns a THREE.Group of normal arrows sampling `normals` (flat or
     // nested, see #normalAt) across the grid; empty when none were shipped.
+    // Drawn like ArrowHelpers, but batched: one LineSegments for every shaft
+    // and one InstancedMesh for every head, instead of two objects (and two
+    // materials) per arrow.
     // `vertexOrder`: `normals` is a surface geometry's flat normal attribute,
     // whose rows run opposite to the data's (see #createSurfaceGeometryFromHeightData).
     #createNormalVectors(heightData, normals, vertexOrder = false) {
@@ -490,8 +500,10 @@ export class Terrain {
         normalVectors.visible =
             this.app.uiState.terrainVisualizationModes.normals || false;
 
-        // Create a helper arrow for each normal
-        const normalLength = TERRAIN_CONFIG.normalLength;
+        const length = TERRAIN_CONFIG.normalLength;
+        // ArrowHelper's default head proportions.
+        const headLength = length * 0.2;
+        const headWidth = headLength * 0.2;
         const skipFactor = Math.max(
             1,
             Math.floor(resolutionX / TERRAIN_CONFIG.skipNormalCells)
@@ -499,36 +511,57 @@ export class Terrain {
 
         if (!normals) return normalVectors; // nothing shipped: no arrows to draw
 
-        // Sample normals at regular intervals
+        const shafts = [];
+        const heads = [];
+        const origin = new THREE.Vector3();
+        const direction = new THREE.Vector3();
+        const tip = new THREE.Vector3();
+        const up = new THREE.Vector3(0, 1, 0);
+        const rotation = new THREE.Quaternion();
+        const headScale = new THREE.Vector3(headWidth, headLength, headWidth);
+        const matrix = new THREE.Matrix4();
         for (let row = 0; row < resolutionY; row += skipFactor) {
             for (let col = 0; col < resolutionX; col += skipFactor) {
                 const dataIndex = row * resolutionX + col;
+                if (dataIndex >= heightData.length) continue;
+                origin.set(
+                    minX + col * (sizeX / (resolutionX - 1)),
+                    minY + row * (sizeY / (resolutionY - 1)),
+                    heightData[dataIndex]
+                );
+                const [nx, ny, nz] = Terrain.#normalAt(
+                    normals,
+                    vertexOrder ? (resolutionY - row - 1) * resolutionX + col : dataIndex
+                );
+                direction.set(nx, ny, nz).normalize();
+                if (!(direction.lengthSq() > 0)) direction.set(0, 0, 1);
 
-                if (dataIndex < heightData.length) {
-                    // Calculate real-world coordinates
-                    const x = minX + col * (sizeX / (resolutionX - 1));
-                    const y = minY + row * (sizeY / (resolutionY - 1));
-                    const z = heightData[dataIndex];
-
-                    const [nx, ny, nz] = Terrain.#normalAt(
-                        normals,
-                        vertexOrder ? (resolutionY - row - 1) * resolutionX + col : dataIndex
-                    );
-
-                    const origin = new THREE.Vector3(x, y, z);
-                    const direction = new THREE.Vector3(nx, ny, nz);
-
-                    const arrowHelper = new THREE.ArrowHelper(
-                        direction.normalize(),
-                        origin,
-                        normalLength,
-                        THEME.red
-                    );
-
-                    normalVectors.add(arrowHelper);
-                }
+                tip.copy(direction).multiplyScalar(length - headLength).add(origin);
+                shafts.push(origin.x, origin.y, origin.z, tip.x, tip.y, tip.z);
+                tip.copy(direction).multiplyScalar(length).add(origin);
+                matrix.compose(tip, rotation.setFromUnitVectors(up, direction), headScale);
+                heads.push(...matrix.elements);
             }
         }
+
+        this.#normalParts ??= {
+            line: new THREE.LineBasicMaterial({ color: THEME.red, toneMapped: false }),
+            head: new THREE.MeshBasicMaterial({ color: THEME.red, toneMapped: false }),
+            // ArrowHelper's cone: tip at the origin, pointing along +Y.
+            cone: new THREE.CylinderGeometry(0, 0.5, 1, 5, 1).translate(0, -0.5, 0),
+        };
+        const shaftGeometry = new THREE.BufferGeometry();
+        shaftGeometry.setAttribute("position", new THREE.Float32BufferAttribute(shafts, 3));
+        const shaftLines = new THREE.LineSegments(shaftGeometry, this.#normalParts.line);
+        const headMeshes = new THREE.InstancedMesh(
+            this.#normalParts.cone,
+            this.#normalParts.head,
+            heads.length / 16
+        );
+        headMeshes.instanceMatrix.array.set(heads);
+        // The probe only uses "surface" hits (see the wireframe's).
+        shaftLines.raycast = headMeshes.raycast = () => {};
+        normalVectors.add(shaftLines, headMeshes);
         return normalVectors;
     }
 
@@ -745,18 +778,30 @@ export class Terrain {
         return this.#maxAbsDelta(layer, batchA, batchB);
     }
 
+    // Recolors the drawn batches' surfaces (a singleton's one shared
+    // geometry is batch 0's); hidden batches are marked stale and recolored
+    // by refreshBatchVisibility once shown, from the then-current uiState.
+    #recolor(callableColormap) {
+        const batchManager = this.app.batchManager;
+        const batchesToUpdate = this.isSingleton ? 1 : batchManager.simBatches;
+        for (let i = 0; i < batchesToUpdate; i++) {
+            if (!this.isSingleton && batchManager.isBatchVisible && !batchManager.isBatchVisible(i)) {
+                this.#staleColors.add(i);
+                continue;
+            }
+            this.#recolorBatch(i, callableColormap);
+        }
+    }
+
+    #recolorBatch(i, callableColormap) {
+        this.#staleColors.delete(i);
+        const surfaceMesh = this.group.children[i].getObjectByName("surface");
+        this.#updateSurfaceColor(i, surfaceMesh.geometry, callableColormap);
+    }
+
     // Update terrain colors with current colormap
     setColorMap(colormapName) {
-        // Update the main terrain surface
-        const callableColormap = getCallableFromColorMapName(colormapName);
-        const batchesToUpdate = this.isSingleton ? 1 : this.app.batchManager.simBatches;
-
-        for (let i = 0; i < batchesToUpdate; i++) {
-            const batchGroup = this.group.children[i];
-            const surfaceMesh = batchGroup.getObjectByName("surface");
-            const geometry = surfaceMesh.geometry;
-            this.#updateSurfaceColor(i, geometry, callableColormap);
-        }
+        this.#recolor(getCallableFromColorMapName(colormapName));
     }
 
     // Update terrain colors with current mode
@@ -773,15 +818,7 @@ export class Terrain {
                 this.app.legend?.update();
             }, () => {});
         }
-        const callableColormap = getCallableFromColorMapName(this.app.uiState.terrainColorMap);
-        const batchesToUpdate = this.isSingleton ? 1 : this.app.batchManager.simBatches;
-
-        for (let i = 0; i < batchesToUpdate; i++) {
-            const batchGroup = this.group.children[i];
-            const surfaceMesh = batchGroup.getObjectByName("surface");
-            const geometry = surfaceMesh.geometry;
-            this.#updateSurfaceColor(i, geometry, callableColormap);
-        }
+        this.#recolor(getCallableFromColorMapName(this.app.uiState.terrainColorMap));
     }
 
     getAvailableColorModes() {
@@ -931,6 +968,7 @@ export class Terrain {
 
         for (const batchGroup of this.group.children) {
             batchGroup.traverse((child) => {
+                if (child.isInstancedMesh) child.dispose(); // frees its instanceMatrix buffer
                 if (child.geometry) geometries.add(child.geometry);
                 if (child.material) {
                     if (Array.isArray(child.material)) {

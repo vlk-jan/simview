@@ -171,7 +171,8 @@ describe("Body pointcloud color/embedding", () => {
             plain.recolorBySimilarity(0);
             plain.resetPointColors();
             const points = plain.representations.points[0];
-            expect(points.geometry.getAttribute("color")).toBeUndefined();
+            // The color attribute is kept for the next recolor (deleting it
+            // would orphan its GPU buffer); vertexColors off ignores it.
             expect(points.material.vertexColors).toBe(false);
             expect(plain.shownPointColors).toBeNull();
         });
@@ -491,5 +492,107 @@ describe("Body history with omitted frames", () => {
         // Quaternions stored (x, y, z, w): identity everywhere, none zeroed.
         expect(body.quaternionHistory[0][3]).toBe(1);
         expect(body.quaternionHistory[0][11]).toBe(1);
+    });
+});
+
+describe("Body shared point-cloud geometry", () => {
+    it("gives every batch its own Points but one shared geometry and material", () => {
+        const body = new Body(makePointcloudBodyData({ color: COLORS, embedding: EMBEDDING }), fakeApp(12));
+        const points = body.representations.points;
+        expect(points).toHaveLength(12);
+        expect(new Set(points.map((p) => p.geometry)).size).toBe(1);
+        expect(new Set(points.map((p) => p.material)).size).toBe(1);
+        expect(points.map((p) => p.userData.batchIndex)).toEqual([...Array(12).keys()]);
+    });
+
+    it("a batch built later (focus moved) joins the shared geometry with the current colors", () => {
+        const visible = new Set([0]);
+        const body = new Body(makePointcloudBodyData({ color: COLORS, embedding: EMBEDDING }), focusedApp(3, visible));
+        body.recolorBySimilarity(0, "grayscale");
+        visible.add(2);
+        body.refreshBatchVisibility();
+        const [first, , late] = body.representations.points;
+        expect(late.geometry).toBe(first.geometry);
+        expect(late.material.vertexColors).toBe(true);
+    });
+
+    it("dispose frees each shared geometry/material and every InstancedMesh exactly once", async () => {
+        const THREE = await import("three");
+        const app = fakeApp(3);
+        const pcBody = new Body(makePointcloudBodyData(), app);
+        const boxBody = new Body({ name: "box", shape: { type: "box", hx: 1, hy: 1, hz: 1 } }, app);
+        for (const body of [pcBody, boxBody]) {
+            const parent = new THREE.Group();
+            parent.add(body.group);
+            const targets = new Set();
+            body.group.traverse((child) => {
+                if (child.geometry) targets.add(child.geometry);
+                if (child.isInstancedMesh) targets.add(child);
+            });
+            const counts = new Map();
+            for (const obj of targets) {
+                obj.addEventListener("dispose", () => counts.set(obj, (counts.get(obj) ?? 0) + 1));
+            }
+            body.dispose();
+            expect(counts.size).toBe(targets.size);
+            expect([...counts.values()].every((n) => n === 1)).toBe(true);
+        }
+    });
+});
+
+describe("Body point colors without static colors", () => {
+    it("keeps (and reuses) the color attribute across reset/recolor cycles", () => {
+        const body = new Body(makePointcloudBodyData({ embedding: EMBEDDING }), fakeApp(2));
+        body.recolorBySimilarity(0);
+        const attr = body.representations.points[0].geometry.getAttribute("color");
+        body.resetPointColors();
+        expect(body.representations.points[0].material.vertexColors).toBe(false);
+        body.recolorBySimilarity(1);
+        expect(body.representations.points[0].geometry.getAttribute("color")).toBe(attr);
+        expect(body.representations.points[0].material.vertexColors).toBe(true);
+    });
+});
+
+describe("Body per-frame work", () => {
+    it("re-uploads contact sizes only when a batch's contacts change, and only the changed span", () => {
+        const body = new Body({ ...makePointcloudBodyData(), availableAttributes: ["contacts"] }, fakeApp(1));
+        const size = body.contactPoints[0].geometry.getAttribute("size");
+        body.updateState({ contacts: [[1, 2]] });
+        const version = size.version;
+        size.clearUpdateRanges();
+        body.updateState({ contacts: [[1, 2]] });
+        expect(size.version).toBe(version);
+        body.updateState({ contacts: [[2, 3]] });
+        expect(size.version).toBeGreaterThan(version);
+        expect(size.updateRanges).toEqual([{ start: 1, count: 3 }]);
+        expect(Array.from(body.contactPointSizes[0]).map((s) => s > 0)).toEqual([false, false, true, true]);
+    });
+
+    it("collapses a batch with a NaN pose instead of drawing it at the origin", async () => {
+        const THREE = await import("three");
+        const body = new Body({ name: "box", shape: { type: "box", hx: 1, hy: 1, hz: 1 } }, fakeApp(2));
+        body.updateState({ bodyTransform: [[1, 2, 3, 1, 0, 0, 0], [NaN, NaN, NaN, NaN, NaN, NaN, NaN]] });
+        const m = new THREE.Matrix4();
+        body.representations.mesh.getMatrixAt(1, m);
+        expect(new THREE.Vector3().setFromMatrixScale(m).toArray()).toEqual([0, 0, 0]);
+        expect(m.elements.every(Number.isFinite)).toBe(true);
+        body.representations.mesh.computeBoundingSphere();
+        expect(Number.isFinite(body.representations.mesh.boundingSphere.radius)).toBe(true);
+        body.representations.mesh.getMatrixAt(0, m);
+        expect(new THREE.Vector3().setFromMatrixPosition(m).toArray()).toEqual([1, 2, 3]);
+    });
+
+    it("skips hidden batches' matrices per frame, and catches them up when shown", async () => {
+        const THREE = await import("three");
+        const visible = new Set([0]);
+        const body = new Body({ name: "box", shape: { type: "box", hx: 1, hy: 1, hz: 1 } }, focusedApp(2, visible));
+        body.updateState({ bodyTransform: [[1, 0, 0, 1, 0, 0, 0], [5, 0, 0, 1, 0, 0, 0]] });
+        const m = new THREE.Matrix4();
+        body.representations.mesh.getMatrixAt(1, m);
+        expect(new THREE.Vector3().setFromMatrixScale(m).x).toBe(0);
+        visible.add(1);
+        body.refreshBatchVisibility();
+        body.representations.mesh.getMatrixAt(1, m);
+        expect(new THREE.Vector3().setFromMatrixPosition(m).x).toBe(5);
     });
 });

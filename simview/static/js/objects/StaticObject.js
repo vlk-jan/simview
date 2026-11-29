@@ -60,8 +60,11 @@ export class StaticObject {
             const [meshConfig, pointsConfig] = configsFor(shape);
 
             if (shape.type === "pointcloud") {
-                for (let i = 0; i < this.batchSize; i++) {
-                    const points = createPoints(shape.points, pointsConfig);
+                // One shared geometry and material; each batch only gets its
+                // own THREE.Points at its offset.
+                const shared = createPoints(shape.points, pointsConfig);
+                for (let i = 0; shared && i < this.batchSize; i++) {
+                    const points = i === 0 ? shared : new THREE.Points(shared.geometry, shared.material);
                     if (points) {
                         points.visible = this.app.uiState.bodyVisualizationMode === "points";
                         const offset = this.app.batchManager.getBatchOffset(i);
@@ -205,10 +208,12 @@ export class StaticObject {
                 this.group.parent.remove(this.group);
             }
             // The singleton path shares one geometry between its mesh and
-            // wireframe InstancedMeshes, so dedupe before disposing.
+            // wireframe InstancedMeshes (and one across its per-batch point
+            // clouds), so dedupe before disposing.
             const geometries = new Set();
             const materials = new Set();
             this.group.traverse((child) => {
+                if (child.isInstancedMesh) child.dispose(); // frees its instanceMatrix buffer
                 if (child.geometry) geometries.add(child.geometry);
                 if (child.material) {
                     (Array.isArray(child.material) ? child.material : [child.material]).forEach(

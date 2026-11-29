@@ -214,11 +214,20 @@ describe("Terrain surface shading normals", () => {
         const terrain = new Terrain(data, fakeApp(2));
         terrain.toggleVisualization("normals", true);
         const batch0 = terrain.group.getObjectByName("batch0");
-        const arrows = batch0.getObjectByName("normals").children;
-        expect(arrows.length).toBe(RESOLUTION * RESOLUTION);
+        // One LineSegments of shafts plus one InstancedMesh of heads.
+        const [shafts, heads] = batch0.getObjectByName("normals").children;
+        expect(shafts.isLineSegments).toBe(true);
+        expect(heads.isInstancedMesh).toBe(true);
+        expect(heads.count).toBe(RESOLUTION * RESOLUTION);
+        expect(shafts.geometry.attributes.position.count).toBe(2 * RESOLUTION * RESOLUTION);
         // Arrow 0 sits on data cell 0 (row 0, col 0), which is vertex 2.
         const normal = batch0.getObjectByName("surface").geometry.attributes.normal;
-        const dir = new THREE.Vector3(0, 1, 0).applyQuaternion(arrows[0].quaternion);
+        const p = shafts.geometry.attributes.position;
+        const dir = new THREE.Vector3(p.getX(1) - p.getX(0), p.getY(1) - p.getY(0), p.getZ(1) - p.getZ(0)).normalize();
+        const m = new THREE.Matrix4();
+        heads.getMatrixAt(0, m);
+        const headDir = new THREE.Vector3(0, 1, 0).applyQuaternion(new THREE.Quaternion().setFromRotationMatrix(m.extractRotation(m)));
+        expect(headDir.dot(dir)).toBeCloseTo(1);
         expect(dir.x).toBeCloseTo(normal.getX(2));
         expect(dir.z).toBeCloseTo(normal.getZ(2));
     });
@@ -363,5 +372,53 @@ describe("Terrain deferred property layers", () => {
         expect(terrain.getPropertiesAt(0, 1, 0).friction).toBeUndefined();
         await terrain.propertyLoadsSettled();
         expect(terrain.getPropertiesAt(0, 1, 0).friction).toBeCloseTo(0.3);
+    });
+});
+
+describe("Terrain recolor and normals cost", () => {
+    function focusedTerrainApp(visible) {
+        const app = fakeApp(2);
+        app.batchManager.isBatchVisible = (i) => visible.has(i);
+        return app;
+    }
+
+    it("recolors only drawn batches, and a hidden one once it is shown", () => {
+        const visible = new Set([0]);
+        const app = focusedTerrainApp(visible);
+        const terrain = new Terrain(makeTerrainData(false), app);
+        const color = (i) => terrain.group.children[i].getObjectByName("surface").geometry.attributes.color;
+        const before = [color(0).version, color(1).version];
+        app.uiState.terrainColorMode = "friction";
+        terrain.setColorMode("friction");
+        expect(color(0).version).toBeGreaterThan(before[0]);
+        expect(color(1).version).toBe(before[1]);
+
+        visible.add(1);
+        terrain.refreshBatchVisibility();
+        expect(color(1).version).toBeGreaterThan(before[1]);
+        // Same colors a full recolor would have given batch 1.
+        const shown = Array.from(color(1).array);
+        const direct = new Terrain(makeTerrainData(false), fakeApp(2));
+        direct.app.uiState.terrainColorMode = "friction";
+        direct.setColorMode("friction");
+        expect(shown).toEqual(Array.from(direct.group.children[1].getObjectByName("surface").geometry.attributes.color.array));
+    });
+
+    it("draws each batch's normals as two objects, disposed once", async () => {
+        const terrain = new Terrain(makeTerrainData(true), fakeApp(2));
+        terrain.toggleVisualization("normals", true);
+        const normals = terrain.group.children.map((g) => g.getObjectByName("normals"));
+        expect(normals.map((n) => n.children.length)).toEqual([2, 2]);
+        // A singleton shares one shaft geometry and the cone geometry/materials across batches.
+        expect(normals[0].children[0].geometry).toBe(normals[1].children[0].geometry);
+        expect(normals[0].children[1].material).toBe(normals[1].children[1].material);
+
+        let headDisposals = 0;
+        normals.forEach((n) => n.children[1].addEventListener("dispose", () => headDisposals++));
+        let coneDisposals = 0;
+        normals[0].children[1].geometry.addEventListener("dispose", () => coneDisposals++);
+        terrain.dispose();
+        expect(headDisposals).toBe(2);
+        expect(coneDisposals).toBe(1);
     });
 });
