@@ -187,6 +187,7 @@ class SimulationScene:
             viewer_defaults=viewer_defaults,
         )
         self.states: list[dict] = []
+        self._warned_time_order = False
 
     def mark_episode(
         self, label: str | None = None, start_index: int | None = None
@@ -338,6 +339,7 @@ class SimulationScene:
                     "model. These values will be ignored."
                 )
 
+        self._check_time_order(time)
         self.states.append(
             {
                 "time": time,
@@ -455,10 +457,29 @@ class SimulationScene:
                 }
                 for name, fields in prepared
             ]
+            self._check_time_order(times[t])
             state = {"time": times[t], "bodies": bodies}
             for name, arr in scalars.items():
                 state[name] = arr[t].tolist()
             self.states.append(state)
+
+    def _check_time_order(self, time: float) -> None:
+        """Warn (once per scene) when `time` goes backwards: the viewer seeks
+        by binary search over `times`, so a non-increasing timeline (e.g. time
+        reset to 0 each episode) leaves frames unreachable in playback."""
+        if self._warned_time_order or not self.states:
+            return
+        previous = self.states[-1]["time"]
+        if time < previous:
+            self._warned_time_order = True
+            logger.warning(
+                "State time %s is earlier than the previous state's (%s): times "
+                "must keep increasing across the whole scene, including across "
+                "episodes, or playback can't reach some frames. Offset each "
+                "episode's times instead of restarting them.",
+                time,
+                previous,
+            )
 
     def _prepare_for_output(self) -> None:
         """Validate and reconcile the model against the states before it is

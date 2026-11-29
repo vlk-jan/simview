@@ -32,7 +32,10 @@ scene.mark_episode(label="after reset", start_index=1500)
 ```
 
 Episode starts must be strictly increasing; a repeated or out-of-order index
-raises `ValueError`. Labels are optional — an unlabelled episode is shown as
+raises `ValueError`. State `time`s must keep increasing across episodes too
+(offset each episode's times rather than restarting them at 0): the viewer
+seeks by time, so a timeline that goes backwards leaves frames unreachable,
+and `add_state`/`add_trajectory` log a warning the first time it happens. Labels are optional — an unlabelled episode is shown as
 "Episode N".
 
 ## In the viewer

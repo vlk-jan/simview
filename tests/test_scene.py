@@ -720,3 +720,14 @@ def test_create_polyline_validation():
     scene.create_polyline("p", torch.zeros(2, 3))
     with pytest.raises(ValueError, match="already exists"):
         scene.create_polyline("p", torch.zeros(2, 3))
+
+
+def test_time_going_backwards_warns_once(caplog):
+    scene = build_scene(batch_size=1)
+    caplog.clear()
+    pos = torch.zeros(1, 3)
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    last = scene.states[-1]["time"]
+    for t in (last + 1.0, 0.0, -1.0):  # two backwards steps, one warning
+        scene.add_state(t, [SimViewBodyState("Box", pos, quat)], {"energy": [0.0]})
+    assert caplog.text.count("must keep increasing") == 1
