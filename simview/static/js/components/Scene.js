@@ -204,8 +204,8 @@ export class Scene {
             const offsetA = this.app.batchManager.getBatchOffset(batchA);
             const offsetB = this.app.batchManager.getBatchOffset(batchB);
 
-            const deltaA = new THREE.Vector3(offsetA.x - activeOffset.x, offsetA.y - activeOffset.y, offsetA.z - activeOffset.z);
-            const deltaB = new THREE.Vector3(offsetB.x - activeOffset.x, offsetB.y - activeOffset.y, offsetB.z - activeOffset.z);
+            const deltaA = (this._splitDeltaA ??= new THREE.Vector3()).set(offsetA.x - activeOffset.x, offsetA.y - activeOffset.y, offsetA.z - activeOffset.z);
+            const deltaB = (this._splitDeltaB ??= new THREE.Vector3()).set(offsetB.x - activeOffset.x, offsetB.y - activeOffset.y, offsetB.z - activeOffset.z);
 
             const width = window.innerWidth;
             const height = window.innerHeight;

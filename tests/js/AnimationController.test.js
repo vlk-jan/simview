@@ -308,3 +308,45 @@ describe("AnimationController timeline that does not start at t=0", () => {
         expect(app._body.calls).toHaveLength(2); // playing: the next tick handles it
     });
 });
+
+describe("AnimationController interpolation across episodes", () => {
+    function episodicController() {
+        const app = makeApp({ smoothInterpolation: true });
+        const ac = new AnimationController(app);
+        ac.store = fakeStore([
+            { time: 0, bodies: [{ name: "a", bodyTransform: transformRow(0) }] },
+            { time: 1, bodies: [{ name: "a", bodyTransform: transformRow(10) }] },
+            { time: 2, bodies: [{ name: "a", bodyTransform: transformRow(-50) }] }, // reset
+            { time: 3, bodies: [{ name: "a", bodyTransform: transformRow(-40) }] },
+        ]);
+        ac._syncTimeline();
+        ac.playbackControls = { episodes: [{ startIndex: 0 }, { startIndex: 2 }] };
+        return { app, ac };
+    }
+    const x = (call) => (Array.isArray(call.bodyTransform[0]) ? call.bodyTransform[0] : call.bodyTransform)[0];
+
+    it("snaps to the nearest frame instead of blending across an episode reset", () => {
+        const { app, ac } = episodicController();
+        ac.currentTime = 1.4;
+        ac.updateScene();
+        ac.currentTime = 1.6;
+        ac.updateScene();
+        expect(app._body.calls.map(x)).toEqual([10, -50]);
+    });
+
+    it("still interpolates within an episode, writing into reused rows", () => {
+        const { app, ac } = episodicController();
+        ac.currentTime = 2.25;
+        ac.updateScene();
+        const first = app._body.calls[0].bodyTransform;
+        expect(x(app._body.calls[0])).toBeCloseTo(-47.5, 10);
+        ac.currentTime = 2.75;
+        ac.updateScene();
+        expect(x(app._body.calls[1])).toBeCloseTo(-42.5, 10);
+        expect(app._body.calls[1].bodyTransform).toBe(first); // scratch rows, no new arrays
+        // A standalone call (no scratch) still returns fresh rows.
+        const a = { bodyTransform: [transformRow(0)] };
+        const b = { bodyTransform: [transformRow(10)] };
+        expect(ac.interpolateBodyState(a, b, 0.5).bodyTransform).not.toBe(ac.interpolateBodyState(a, b, 0.5).bodyTransform);
+    });
+});

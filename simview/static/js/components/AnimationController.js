@@ -9,6 +9,9 @@ import { downloadBlob } from "../utils/csv.js";
 // other ragged/non-numeric field) snaps to the nearest frame instead.
 const INTERPOLATED_VECTOR_ATTRS = ["velocity", "angularVelocity", "force", "torque"];
 
+// A field as per-batch rows (a single row means batch 0).
+const rows = (field) => (Array.isArray(field[0]) ? field : [field]);
+
 // Candidate MediaRecorder mimeTypes for the "webm" recording format, in
 // preference order (VP9 first for better quality/size, VP8 as the widely
 // supported fallback). Picked at runtime via MediaRecorder.isTypeSupported
@@ -84,6 +87,8 @@ export class AnimationController {
         // indices -- consecutive RAF ticks (or scrubs) landing in the same
         // interval reuse both resolved frames instead of re-resolving.
         this._resolvedCache = { lo: -1, hi: -1, frameLo: null, frameHi: null };
+        // Per-body rows interpolateBodyState writes into, reused every tick.
+        this._interpScratch = new Map();
     }
 
     loadAnimation(store) {
@@ -489,8 +494,8 @@ export class AnimationController {
     updateSceneInterpolated() {
         const { lo, hi, alpha } = this.getBracketingIndices(this.currentTime);
 
-        let { frameLo, frameHi } = this._resolvedCache;
-        if (this._resolvedCache.lo !== lo || this._resolvedCache.hi !== hi) {
+        let { frameLo, frameHi, names, snap } = this._resolvedCache;
+        if (this._resolvedCache.lo !== lo || this._resolvedCache.hi !== hi || !names) {
             const simBatches = this.app.batchManager.simBatches;
             frameLo = resolveStateBodies(
                 this.app.bodyMeta,
@@ -507,17 +512,21 @@ export class AnimationController {
                           simBatches,
                           this.store.getFrame(hi).bodies
                       );
-            this._resolvedCache = { lo, hi, frameLo, frameHi };
+            // Union of body names resolved in either bracketing frame -- a
+            // body only present in one (e.g. just appeared/disappeared this
+            // frame) falls back to a nearest-frame snap for that body instead
+            // of being dropped.
+            names = new Set([...frameLo.keys(), ...frameHi.keys()]);
+            // An episode starting at `hi` means `lo` belongs to the previous
+            // run: blending across the reset would sweep bodies through
+            // poses neither episode had, so snap instead.
+            snap = hi > lo && (this.playbackControls?.episodes ?? []).some((e) => e.startIndex === hi);
+            this._resolvedCache = { lo, hi, frameLo, frameHi, names, snap };
         }
 
-        // Union of body names resolved in either bracketing frame -- a body
-        // only present in one (e.g. just appeared/disappeared this frame)
-        // falls back to a nearest-frame snap for that body instead of being
-        // dropped.
-        const names = new Set([...frameLo.keys(), ...frameHi.keys()]);
-        names.forEach((name) => {
+        for (const name of names) {
             const body = this.app.bodies.get(name);
-            if (!body) return;
+            if (!body) continue;
 
             const a = frameLo.get(name);
             const b = frameHi.get(name);
@@ -525,33 +534,42 @@ export class AnimationController {
                 // Present in only one bracketing frame: nothing sensible to
                 // interpolate against, snap to whichever exists.
                 body.updateState(a || b);
-                return;
+                continue;
+            }
+            if (snap) {
+                body.updateState(alpha <= 0.5 ? a : b); // same pick as getStateIndexForTime
+                continue;
             }
 
-            body.updateState(this.interpolateBodyState(a, b, alpha));
-        });
+            let scratch = this._interpScratch.get(name);
+            if (!scratch) this._interpScratch.set(name, (scratch = {}));
+            body.updateState(this.interpolateBodyState(a, b, alpha, scratch));
+        }
     }
 
     // Blends two resolved bodyState entries (same shape resolveStateBodies
     // produces) into one interpolated bodyState: bodyTransform position lerp +
     // quaternion slerp (shortest path), optional vector attributes lerp'd,
     // everything else (contacts, and any other ragged field) snaps to
-    // whichever frame alpha is closer to.
-    interpolateBodyState(a, b, alpha) {
+    // whichever frame alpha is closer to. `scratch` (a per-body object),
+    // when given, holds rows reused across calls instead of new ones; the
+    // result is then only valid until the next call with the same scratch.
+    interpolateBodyState(a, b, alpha, scratch = null) {
         const out = { ...(alpha < 0.5 ? a : b) };
 
         if (a.bodyTransform && b.bodyTransform) {
-            const rowsA = Array.isArray(a.bodyTransform[0]) ? a.bodyTransform : [a.bodyTransform];
-            const rowsB = Array.isArray(b.bodyTransform[0]) ? b.bodyTransform : [b.bodyTransform];
-            out.bodyTransform = interpolateTransformRows(rowsA, rowsB, alpha);
+            out.bodyTransform = interpolateTransformRows(
+                rows(a.bodyTransform),
+                rows(b.bodyTransform),
+                alpha,
+                scratch && (scratch.bodyTransform ??= [])
+            );
         }
 
-        INTERPOLATED_VECTOR_ATTRS.forEach((attr) => {
-            if (!a[attr] || !b[attr]) return;
-            const rowsA = Array.isArray(a[attr][0]) ? a[attr] : [a[attr]];
-            const rowsB = Array.isArray(b[attr][0]) ? b[attr] : [b[attr]];
-            out[attr] = lerpVectorRows(rowsA, rowsB, alpha);
-        });
+        for (const attr of INTERPOLATED_VECTOR_ATTRS) {
+            if (!a[attr] || !b[attr]) continue;
+            out[attr] = lerpVectorRows(rows(a[attr]), rows(b[attr]), alpha, scratch && (scratch[attr] ??= []));
+        }
 
         return out;
     }

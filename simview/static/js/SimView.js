@@ -850,10 +850,13 @@ export class SimView {
                 const body = this.bodies.get(this.uiState.trackBody);
                 if (body && this.batchManager) {
                     const activeBatch = this.batchManager.currentlyActiveBatch;
-                    if (body.positions && body.positions[activeBatch]) {
-                        const pos = body.positions[activeBatch];
+                    const pos = body.positions?.[activeBatch];
+                    // A NaN pose (an env with no valid state) would drag the camera to NaN.
+                    if (pos && Number.isFinite(pos.x + pos.y + pos.z)) {
                         const offset = this.batchManager.getBatchOffset(activeBatch);
-                        const currentBodyPos = new THREE.Vector3(pos.x + offset.x, pos.y + offset.y, pos.z + offset.z);
+                        // Scratch vectors: this runs every frame while tracking.
+                        const currentBodyPos = (this._trackPos ??= new THREE.Vector3()).set(pos.x + offset.x, pos.y + offset.y, pos.z + offset.z);
+                        const delta = (this._trackDelta ??= new THREE.Vector3());
 
                         try {
                             if (
@@ -861,13 +864,13 @@ export class SimView {
                                 this._lastTrackedBatch !== activeBatch
                             ) {
                                 // On first tracking or a body/batch switch, center the target on the body, preserving the viewing angle
-                                const delta = currentBodyPos.clone().sub(this.scene.controls.target);
+                                delta.subVectors(currentBodyPos, this.scene.controls.target);
                                 this.scene.camera.position.add(delta);
                                 this.scene.controls.target.copy(currentBodyPos);
                                 this.scene.controls.update();
                             } else if (this._lastTrackedPosition) {
                                 // On subsequent frames, shift camera and target by the exact movement delta of the body
-                                const delta = currentBodyPos.clone().sub(this._lastTrackedPosition);
+                                delta.subVectors(currentBodyPos, this._lastTrackedPosition);
                                 // Only update if it actually moved
                                 if (delta.lengthSq() > 0) {
                                     this.scene.camera.position.add(delta);
@@ -881,7 +884,7 @@ export class SimView {
 
                         this._lastTrackedBody = this.uiState.trackBody;
                         this._lastTrackedBatch = activeBatch;
-                        this._lastTrackedPosition = currentBodyPos.clone();
+                        this._lastTrackedPosition = (this._lastTrackedPosition ?? new THREE.Vector3()).copy(currentBodyPos);
                     }
                 }
             } else {

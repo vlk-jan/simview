@@ -164,3 +164,26 @@ describe("row-count mismatch passes extras through from the longer array", () =>
         expect(interpolateTransformRows(a, b, 0.5)[1]).toEqual([5, 5, 5, 1, 0, 0, 0]);
     });
 });
+
+describe("writing into an `out` array (smooth playback's scratch rows)", () => {
+    it("gives bit-identical results to the allocating form, reusing its rows", () => {
+        const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), 1);
+        const a = [transformFor([0, 1, 2], new THREE.Quaternion()), transformFor([3, 4, 5], q)];
+        const b = [transformFor([7, 8, 9], q), transformFor([1, 1, 1], new THREE.Quaternion()), transformFor([5, 5, 5], q)];
+        const out = [];
+        const first = interpolateTransformRows(a, b, 0.3, out);
+        expect(first).toBe(out);
+        const row0 = out[0];
+        interpolateTransformRows(a, b, 0.7, out);
+        expect(out[0]).toBe(row0);
+        expect(out).toEqual(interpolateTransformRows(a, b, 0.7));
+        // The extra row is copied, never aliased: reusing `out` can't touch `b`.
+        expect(out[2]).not.toBe(b[2]);
+        interpolateTransformRows([a[0]], [b[0]], 0.5, out);
+        expect(b[2]).toEqual(transformFor([5, 5, 5], q));
+
+        const vOut = [];
+        lerpVectorRows([[0, 0, 0]], [[2, 4, 6], [1, 1, 1]], 0.25, vOut);
+        expect(vOut).toEqual(lerpVectorRows([[0, 0, 0]], [[2, 4, 6], [1, 1, 1]], 0.25));
+    });
+});
