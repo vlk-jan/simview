@@ -52,10 +52,22 @@ function validateColumnar(times, bodies, scalars, simBatches) {
     for (const body of bodies) {
         for (const field in body.fields) {
             const value = body.fields[field];
-            if (value && typeof value.rowsAt === "function") continue; // WindowedField
             const width = COLUMNAR_FIELD_WIDTHS[field];
             if (!width) {
                 throw new Error(`Unknown columnar state field "${field}" on body "${body.name}"`);
+            }
+            // A WindowedField's blob isn't here to measure (it checks the
+            // size the server reports on its first range response); its
+            // declared shape still has to match this store's.
+            if (value && typeof value.rowsAt === "function") {
+                if (value.totalFrames !== T || value.batchCount !== B || value.width !== width) {
+                    throw new Error(
+                        `Windowed field "${field}" of body "${body.name}" is shaped ` +
+                            `${value.totalFrames} x ${value.batchCount} x ${value.width}; ` +
+                            `expected ${T} frames x ${B} batches x ${width}`
+                    );
+                }
+                continue;
             }
             if (value.length !== T * B * width) {
                 throw new Error(
@@ -243,17 +255,13 @@ export class LegacyStateStore {
     // `simBatches` is passed explicitly: the legacy shape records no batch
     // count of its own (callers use app.batchManager.simBatches).
     getScalarSeries(name, simBatches) {
+        // A frame missing the scalar (or a batch's value) is a NaN gap, as
+        // in the columnar store and the live path (utils/scalarSeries.js).
         const series = new Array(simBatches).fill().map(() => []);
         for (const state of this._states) {
             const values = state[name];
-            if (values === undefined) {
-                throw new Error(`Scalar "${name}" not found in state.`);
-            }
             for (let b = 0; b < simBatches; b++) {
-                if (values[b] === undefined) {
-                    throw new Error(`Scalar "${name}" not found in state at index ${b}.`);
-                }
-                series[b].push(values[b]);
+                series[b].push(values?.[b] ?? NaN);
             }
         }
         return series;

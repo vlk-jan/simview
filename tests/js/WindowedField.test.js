@@ -286,3 +286,81 @@ describe("WindowedField Range handling", () => {
         expect(field.rowsAt(0)).not.toBe(null);
     });
 });
+
+describe("WindowedField superseded fetches", () => {
+    it("aborts in-flight windows a scrub has moved away from, without backing them off", async () => {
+        const signals = new Map();
+        const fetchImpl = (url, options) => {
+            const start = Number(options.headers.Range.replace("bytes=", "").split("-")[0]);
+            signals.set(start, options.signal);
+            // Like a real fetch, an abort rejects; otherwise it never settles here.
+            return new Promise((_, reject) =>
+                options.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))
+            );
+        };
+        const field = new WindowedField("/blob/tok/0", {
+            totalFrames: TOTAL_FRAMES,
+            batchCount: BATCHES,
+            width: WIDTH,
+            fetchImpl,
+        });
+        const startOf = (w) => w * field.windowFrames * field.bytesPerFrame;
+
+        field.rowsAt(0); // windows 0, 1
+        field.rowsAt(3 * field.windowFrames); // scrub to the last window: 0 is out of range
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(signals.get(startOf(0)).aborted).toBe(true);
+        expect(signals.get(startOf(3)).aborted).toBe(false);
+        // Window 2 (target - 1) is kept for the interpolated read of the previous frame.
+        expect(field._pending.has(0)).toBe(false);
+        expect(field._failedAt.size).toBe(0);
+        // Coming back refetches it at once.
+        const before = field.fetchCount;
+        field.rowsAt(0);
+        expect(field.fetchCount).toBeGreaterThan(before);
+    });
+
+    it("drops a superseded window's data even if its body still arrives", async () => {
+        const server = fakeBlobServer(TOTAL_FRAMES, BATCHES, WIDTH);
+        const release = [];
+        const fetchImpl = (url, options) => new Promise((resolve) => release.push(() => resolve(server.fetchImpl(url, options))));
+        const field = new WindowedField("/blob/tok/0", {
+            totalFrames: TOTAL_FRAMES,
+            batchCount: BATCHES,
+            width: WIDTH,
+            fetchImpl,
+        });
+        field.rowsAt(0);
+        field.rowsAt(3 * field.windowFrames);
+        release.forEach((resolve) => resolve());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(field._windows.has(0)).toBe(false);
+        expect(field.rowsAt(3 * field.windowFrames)).not.toBe(null);
+    });
+
+    it("disables itself when the server reports a blob of the wrong size", async () => {
+        const server = fakeBlobServer(TOTAL_FRAMES, BATCHES, WIDTH);
+        const fetchImpl = (url, options) =>
+            server.fetchImpl(url, options).then((r) => ({ ...r, headers: { get: () => "bytes 0-1/12" } }));
+        const errors = [];
+        const originalError = console.error;
+        console.error = (e) => errors.push(e);
+        try {
+            const field = new WindowedField("/blob/tok/0", {
+                totalFrames: TOTAL_FRAMES,
+                batchCount: BATCHES,
+                width: WIDTH,
+                fetchImpl,
+            });
+            field.rowsAt(0);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(String(errors[0])).toMatch(/is 12 bytes; expected/);
+            const count = field.fetchCount;
+            field.rowsAt(5 * field.windowFrames);
+            expect(field.fetchCount).toBe(count);
+            expect(field.rowsAt(0)).toBe(null);
+        } finally {
+            console.error = originalError;
+        }
+    });
+});

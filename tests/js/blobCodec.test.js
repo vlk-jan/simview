@@ -79,3 +79,12 @@ describe("decodeStateField partial rows", () => {
         expect(() => decodeStateField("__b64__" + btoa(s), 7)).toThrow(/not a multiple/);
     });
 });
+
+describe("decodeStatesChunk null poses", () => {
+    it("reads a JSON null pose component as NaN, not 0 (the origin)", () => {
+        const chunk = [{ time: 0, bodies: [{ name: "a", bodyTransform: [[1, 2, 3, 1, 0, 0, 0], [null, null, null, null, null, null, null]] }] }];
+        decodeStatesChunk(chunk);
+        expect(chunk[0].bodies[0].bodyTransform[0]).toEqual([1, 2, 3, 1, 0, 0, 0]);
+        expect(chunk[0].bodies[0].bodyTransform[1].every(Number.isNaN)).toBe(true);
+    });
+});

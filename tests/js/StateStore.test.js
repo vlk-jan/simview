@@ -137,7 +137,7 @@ describe("getTransformFrame", () => {
     it("returns the same bodyTransform rows as getFrame without touching windowed fields", () => {
         const fixture = buildColumnarFixture();
         const rowsAt = vi.fn(() => null);
-        fixture.bodies[0].fields.velocity = { rowsAt };
+        fixture.bodies[0].fields.velocity = { rowsAt, totalFrames: T, batchCount: B, width: 3 };
         const store = new ColumnarStateStore(fixture, B);
         for (let t = 0; t < T; t++) {
             const frame = store.getTransformFrame(t);
@@ -182,10 +182,27 @@ describe("columnar blob validation", () => {
         expect(() => new ColumnarStateStore(fixture, B)).toThrow(/scalar "energy"/);
     });
 
-    it("skips validation for a WindowedField (it fetches its own ranges)", () => {
+    it("checks a WindowedField's declared shape instead of its (unfetched) length", () => {
         const fixture = buildColumnarFixture();
-        fixture.bodies[0].fields.velocity = { rowsAt: () => null };
+        const windowed = { rowsAt: () => null, totalFrames: T, batchCount: B, width: 3 };
+        fixture.bodies[0].fields.velocity = windowed;
         expect(() => new ColumnarStateStore(fixture, B)).not.toThrow();
+        windowed.totalFrames = T + 1;
+        expect(() => new ColumnarStateStore(fixture, B)).toThrow(/Windowed field "velocity"/);
+    });
+});
+
+describe("LegacyStateStore.getScalarSeries with gaps", () => {
+    it("reads a frame missing the scalar (or one batch's value, or a JSON null) as NaN", () => {
+        const store = new LegacyStateStore([
+            { time: 0, bodies: [], energy: [1, 2] },
+            { time: 1, bodies: [] },
+            { time: 2, bodies: [], energy: [3] },
+            { time: 3, bodies: [], energy: [null, 4] },
+        ]);
+        const [b0, b1] = store.getScalarSeries("energy", 2);
+        expect(b0).toEqual([1, NaN, 3, NaN]);
+        expect(b1).toEqual([2, NaN, NaN, 4]);
     });
 });
 
