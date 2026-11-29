@@ -201,14 +201,8 @@ def _decode_per_batch(
     A blob's row layout is resolved by its length against the known per-row
     size (`resolution * vector_width` floats): a singleton terrain ships one
     shared row (replicated out to `batch_size` here), while per-batch (or
-    legacy broadcast-singleton) data holds `batch_size` rows.
-
-    A decoded ``__b64__`` blob is flat, so a vector-valued field (normals:
-    `vector_width=3`) needs its per-batch chunk grouped into width-wide
-    vectors to match SimViewTerrain.normals' canonical
-    `list[batch][vertex][xyz]` shape -- otherwise each batch would stay a
-    flat float list, which is indistinguishable on the JS side from a single
-    unbatched list of vectors (see Terrain.js's #normalizeVectorField)."""
+    legacy broadcast-singleton) data holds `batch_size` rows. Decoded rows
+    stay flat; the merged output is a flat blob again anyway."""
     if not is_blob(value):
         # The only `str` values these terrain fields ever take on are
         # `__b64__` blobs (see `_expand_batched`, which requires a `str` here
@@ -225,12 +219,7 @@ def _decode_per_batch(
             f"shared row) or {batch_size * per_row} ({batch_size} batches "
             f"x {per_row})"
         )
-    if vector_width is None:
-        return chunks
-    return [
-        [row[i : i + vector_width] for i in range(0, len(row), vector_width)]
-        for row in chunks
-    ]
+    return chunks
 
 
 def _load_json(path: Path) -> dict:
@@ -537,10 +526,9 @@ def _merge_embedding(
     labels: list[str],
     resolution: int,
     selections: list[list[int] | None],
-) -> str | None:
-    """Concatenate the per-batch terrain `embeddingData` of every file into a
-    single ``__b64__`` blob (the encoding the viewer's Terrain.js splits per
-    batch), or return None (dropping it with a warning, mirroring the
+) -> list[list[float]] | None:
+    """Concatenate the per-batch terrain `embeddingData` rows of every file
+    (one flat `resolution * K` row per merged batch), or return None (dropping it with a warning, mirroring the
     all-or-nothing rule named properties use) when only some files have it or
     their per-cell widths (K) differ.
 
@@ -615,11 +603,7 @@ def _merge_embedding(
         )
         return None
 
-    merged_flat: list[float] = []
-    for rows in per_file_rows:
-        for row in rows:
-            merged_flat.extend(row)
-    return encode_floats(merged_flat)
+    return [row for rows in per_file_rows for row in rows]
 
 
 def _merge_terrain(
@@ -713,6 +697,41 @@ def _merge_terrain(
         values = [t["properties"][name].get(key) for t in terrains]
         return None if any(v is None for v in values) else pick(values)
 
+    height_rows = _concat_lists_or_b64(height_data)
+    property_rows = {n: _concat_lists_or_b64(property_data[n]) for n in kept_properties}
+    # Normals are optional (create_terrain(compute_normals=False)); the viewer
+    # computes its own, so one input without them makes the merge go without.
+    normal_rows = (
+        _concat_lists_or_b64(normals, vector_width=3)
+        if len(normals) == len(terrains)
+        else None
+    )
+    embedding_rows = _merge_embedding(
+        models, batch_sizes, labels, resolution, selections
+    )
+    all_rows = [height_rows, *property_rows.values(), normal_rows, embedding_rows]
+    # A terrain every input shares (a 1-batch one trivially) stays one shared
+    # row, not a copy per merged batch.
+    singleton = all(
+        t.get("isSingleton", False) or b == 1 for t, b in zip(terrains, batch_sizes)
+    ) and all(
+        all(row == rows[0] for row in rows) for rows in all_rows if rows is not None
+    )
+
+    def blob(rows: list) -> str:
+        # Written as float32 blobs (json-format.md "Binary model fields"):
+        # plain JSON lists of a merged grid are ~3x larger and slow to parse.
+        rows = rows[:1] if singleton else rows
+        # Blob-decoded rows are flat; plain-list normals rows hold [x, y, z]s.
+        return encode_floats(
+            [
+                x
+                for row in rows
+                for v in row
+                for x in (v if isinstance(v, list) else (v,))
+            ]
+        )
+
     merged = {
         "dimensions": dims,
         "bounds": {
@@ -720,24 +739,21 @@ def _merge_terrain(
             "minZ": min(t["bounds"]["minZ"] for t in terrains),
             "maxZ": max(t["bounds"]["maxZ"] for t in terrains),
         },
-        "isSingleton": False,
-        "heightData": _concat_lists_or_b64(height_data),
+        "isSingleton": singleton,
+        "heightData": blob(height_rows),
         "properties": {
             name: {
-                "data": _concat_lists_or_b64(property_data[name]),
+                "data": blob(property_rows[name]),
                 "min": _bound(name, "min", min),
                 "max": _bound(name, "max", max),
             }
             for name in kept_properties
         },
     }
-    # Normals are optional (create_terrain(compute_normals=False)); the viewer
-    # computes its own, so one input without them makes the merge go without.
-    if len(normals) == len(terrains):
-        merged["normals"] = _concat_lists_or_b64(normals, vector_width=3)
-    embedding = _merge_embedding(models, batch_sizes, labels, resolution, selections)
-    if embedding is not None:
-        merged["embeddingData"] = embedding
+    if normal_rows is not None:
+        merged["normals"] = blob(normal_rows)
+    if embedding_rows is not None:
+        merged["embeddingData"] = blob(embedding_rows)
     return merged
 
 

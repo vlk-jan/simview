@@ -10,6 +10,7 @@ torch = pytest.importorskip("torch")
 
 from fastapi.testclient import TestClient
 
+from simview.columnar import blob_floats
 from simview.merge import merge_simulation_files
 from simview.scene import BodyShapeType, SimulationScene
 from simview.server import SimViewServer
@@ -135,7 +136,9 @@ def test_per_batch_terrain_merges_across_files(tmp_path):
     merged = merge_simulation_files([path_a, path_b])
 
     assert merged["model"]["simBatches"] == 5
-    height = merged["model"]["terrain"]["heightData"]
+    flat = blob_floats(merged["model"]["terrain"]["heightData"])
+    width = len(flat) // 5
+    height = [flat[i : i + width] for i in range(0, len(flat), width)]
     assert len(height) == 5
     # Each batch's per-batch terrain row is distinct (heights were built with
     # torch.arange, so no two batches share a row) -- confirms rows weren't

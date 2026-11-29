@@ -30,6 +30,22 @@ def _decode_blob_per_batch(value: str, batch_size: int) -> list[list[float]]:
     return [flat[i : i + width] for i in range(0, len(flat), width)]
 
 
+def _terrain_rows(merged: dict, field: str, vec3: bool = False) -> list:
+    """A merged terrain field (`heightData`, `normals` or a property name) as
+    the viewer sees it: decoded, one row per batch (a singleton's shared row
+    repeated), normals grouped into per-vertex vec3s."""
+    terrain = merged["model"]["terrain"]
+    props = terrain.get("properties") or {}
+    value = props[field]["data"] if field in props else terrain[field]
+    batches = merged["model"]["simBatches"]
+    rows = _decode_blob_per_batch(value, 1 if terrain["isSingleton"] else batches)
+    if terrain["isSingleton"]:
+        rows = rows * batches
+    if vec3:
+        rows = [[row[i : i + 3] for i in range(0, len(row), 3)] for row in rows]
+    return rows
+
+
 def build_custom_scene(
     times: list[float], zs: list[float], dt: float = 0.1
 ) -> SimulationScene:
@@ -103,7 +119,7 @@ def test_merge_three_files_concatenates_batches_in_order(tmp_path):
         assert len(box["velocity"]) == 6
         assert len(state["energy"]) == 6
     # Terrain batches are concatenated in the same file order/offsets as bodies.
-    height = merged["model"]["terrain"]["heightData"]
+    height = _terrain_rows(merged, "heightData")
     assert len(height) == 6
 
 
@@ -498,11 +514,9 @@ def test_merge_mixed_binary_and_plain_terrain_data(tmp_path):
     path_b.write_text(json.dumps(data_b))
 
     merged = merge_simulation_files([path_a, path_b])
-    height = merged["model"]["terrain"]["heightData"]
-    normals = merged["model"]["terrain"]["normals"]
-    # Output is a flat-per-batch list: one entry per merged batch (2 total),
-    # each a flat list of floats -- matching the plain-list convention used
-    # when all inputs are unencoded.
+    height = _terrain_rows(merged, "heightData")
+    normals = _terrain_rows(merged, "normals", vec3=True)
+    # One row per merged batch (2 total), whatever each input's encoding.
     assert isinstance(height, list) and len(height) == 2
     assert all(isinstance(row, list) for row in height)
     assert isinstance(normals, list) and len(normals) == 2
@@ -565,7 +579,7 @@ def test_merge_binary_normals_grouped_into_vec3_per_batch(tmp_path):
     assert isinstance(data_a["model"]["terrain"]["normals"], str)  # b64 by default
 
     merged = merge_simulation_files([path_a, path_b])
-    normals = merged["model"]["terrain"]["normals"]
+    normals = _terrain_rows(merged, "normals", vec3=True)
 
     assert merged["model"]["simBatches"] == 4
     assert isinstance(normals, list) and len(normals) == 4
@@ -631,7 +645,7 @@ def test_merge_terrain_legacy_broadcast_singleton(tmp_path):
     for path_b in (path_b_bin, path_b_plain):
         merged = merge_simulation_files([path_a, path_b])
         assert merged["model"]["simBatches"] == 3
-        height = merged["model"]["terrain"]["heightData"]
+        height = _terrain_rows(merged, "heightData")
         assert len(height) == 3
         for row in height:
             assert len(row) == row_width
@@ -664,16 +678,20 @@ def test_merge_terrain_deduplicated_singleton(tmp_path):
     merged = merge_simulation_files([path_a, path_b])
 
     assert merged["model"]["simBatches"] == 3
-    height = merged["model"]["terrain"]["heightData"]
+    # Every input shares one terrain, so the merge keeps a single shared row
+    # (as a blob) instead of writing it once per merged batch.
+    assert merged["model"]["terrain"]["isSingleton"] is True
+    assert len(_decode_blob(merged["model"]["terrain"]["heightData"])) == row_width
+    height = _terrain_rows(merged, "heightData")
     assert len(height) == 3
     for row in height:
         assert row == pytest.approx(expected_row)
-    normals = merged["model"]["terrain"]["normals"]
+    normals = _terrain_rows(merged, "normals", vec3=True)
     assert len(normals) == 3
     for batch in normals:
         assert len(batch) == row_width  # grouped into per-vertex vec3s
         assert all(len(vec) == 3 for vec in batch)
-    friction = merged["model"]["terrain"]["properties"]["friction"]["data"]
+    friction = _terrain_rows(merged, "friction")
     assert len(friction) == 3
     assert all(len(row) == row_width for row in friction)
 
@@ -873,12 +891,14 @@ def test_merge_selects_subset_of_each_files_batches(tmp_path):
         assert [row[0] for row in box["velocity"]] == [0.0, 11.0, 22.0]
         assert state["energy"] == [0.0, 11.0, 22.0]
     # Terrain rows follow the same selection as the body/scalar rows.
-    height = merged["model"]["terrain"]["heightData"]
+    height = _terrain_rows(merged, "heightData")
     assert [row[0] for row in height] == [0.0, 11.0, 22.0]
-    friction = merged["model"]["terrain"]["properties"]["friction"]
-    assert [row[0] for row in friction["data"]] == [0.0, 11.0, 22.0]
-    assert len(merged["model"]["terrain"]["normals"]) == 3
-    assert len(merged["model"]["terrain"]["normals"][0]) == 16  # (vectors, not floats)
+    friction = _terrain_rows(merged, "friction")
+    assert [row[0] for row in friction] == [0.0, 11.0, 22.0]
+    assert len(_terrain_rows(merged, "normals", vec3=True)) == 3
+    assert (
+        len(_terrain_rows(merged, "normals", vec3=True)[0]) == 16
+    )  # (vectors, not floats)
 
 
 def test_merge_selection_accepts_ranges_negative_indices_and_names(tmp_path):
@@ -923,7 +943,7 @@ def test_merge_selection_subsets_a_single_file(tmp_path):
     assert merged["model"]["simBatches"] == 2
     assert merged["model"]["batchNames"] == ["run[0]", "run[2]"]
     assert _merged_zs(merged) == [10.0, 12.0]
-    assert len(merged["model"]["terrain"]["heightData"]) == 2
+    assert len(_terrain_rows(merged, "heightData")) == 2
 
 
 def test_merge_selection_keeps_shared_terrain_and_static_objects_aligned(tmp_path):
@@ -938,8 +958,8 @@ def test_merge_selection_keeps_shared_terrain_and_static_objects_aligned(tmp_pat
     merged = merge_simulation_files([path_a, path_b], [None, "1"])
 
     assert merged["model"]["simBatches"] == 2
-    assert len(merged["model"]["terrain"]["heightData"]) == 2
-    assert len(merged["model"]["terrain"]["normals"]) == 2
+    assert len(_terrain_rows(merged, "heightData")) == 2
+    assert len(_terrain_rows(merged, "normals", vec3=True)) == 2
     for state in merged["states"]:
         assert len(state["bodies"][0]["bodyTransform"]) == 2
         assert len(state["energy"]) == 2
@@ -1092,7 +1112,7 @@ def test_merge_accepts_a_flat_plain_height_grid(tmp_path):
         _save_json(build_scene(1), path, flatten)
 
     merged = merge_simulation_files(paths)
-    assert merged["model"]["terrain"]["heightData"] == [[0.0] * 16, [0.0] * 16]
+    assert _terrain_rows(merged, "heightData") == [[0.0] * 16, [0.0] * 16]
 
 
 def test_merge_keeps_input_batch_names_and_first_viewer_defaults(tmp_path, caplog):
