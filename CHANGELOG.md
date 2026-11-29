@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.2.0] - 2026-11-29
+
 ### Changed
 
 - `websockets` is now a required dependency and `uvicorn>=0.45`. Without a
@@ -1132,7 +1134,8 @@ Baseline release. Highlights of the surface established by this version:
   merge pipeline, CORS-hardened server with cache headers, `py.typed`, and CI
   across Python 3.12/3.13 with a base-install-only check.
 
-[Unreleased]: https://github.com/vlk-jan/simview/compare/v7.1.0...HEAD
+[Unreleased]: https://github.com/vlk-jan/simview/compare/v7.2.0...HEAD
+[7.2.0]: https://github.com/vlk-jan/simview/compare/v7.1.0...v7.2.0
 [7.1.0]: https://github.com/vlk-jan/simview/compare/v7.0.0...v7.1.0
 [7.0.0]: https://github.com/vlk-jan/simview/compare/v6.4.1...v7.0.0
 [6.4.1]: https://github.com/vlk-jan/simview/compare/v6.4.0...v6.4.1
