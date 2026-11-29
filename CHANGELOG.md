@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `websockets` is now a required dependency and `uvicorn>=0.45`. Without a
+  WebSocket library uvicorn answered the live viewer's `/ws/states` with a 404,
+  so live streaming never worked on a plain install; uvicorn 0.45 is the first
+  whose WebSocket transport applies backpressure.
+- `merge_simulation_files` writes merged terrain fields as float32 blobs and
+  keeps a terrain shared by every input as one shared row (`isSingleton`),
+  instead of nested JSON lists copied per batch. A 10-file merge's model went
+  from 61 MB to 17.5 MB.
+- The server stores and serves identical blobs once.
+- `/model` and `/states` are sent uncompressed to clients that don't accept gzip.
+
+### Fixed
+
+- Live: a viewer connecting once the 10,000-frame catch-up buffer was full lost
+  the frames pushed during its catch-up. Episodes marked while a viewer was
+  loading now reach it too.
+- Live: viewers are sent to concurrently with a per-viewer timeout; a viewer
+  that stops reading is dropped and logged instead of growing server memory
+  and throttling every other viewer.
+- Live: a body or state attribute first pushed mid-run is added to the served
+  model (with a warning to reload open tabs) instead of being silently ignored.
+- `encode_floats` packs with `array` instead of `struct.pack(*values)`, ~100x
+  faster and a tenth of the memory on long merged trajectories.
+- `POST /batch-names` no longer re-serializes the model on the event loop.
+- A list of per-batch contact tensors is no longer nested one level too deep
+  (batches with several contacts showed none).
+- Warnings when plain-JSON values lose precision to the float32 columnar layout,
+  and when state times go backwards.
+- Viewer memory: a point-cloud body's batches share one geometry and material
+  (a 12-batch DRIFT scene went from 196 MB to 95 MB of JS heap), and so do
+  singleton static point clouds. Dashed polylines reuse their `lineDistance`
+  buffer, resetting point colors no longer orphans a GPU buffer, and instanced
+  meshes are disposed.
+- Viewer frame time: contact markers re-upload only what changed, interpolated
+  playback allocates far less per tick and skips hidden batches' matrices,
+  terrain recolors only drawn batches, and terrain normal arrows are two
+  batched draw calls per batch instead of two per arrow.
+- Clicks no longer miss instanced bodies that moved since the first raycast.
+- Scrubbing aborts windowed-field fetches the playhead has left behind; a
+  windowed blob of the wrong size is reported instead of decoded.
+- Smooth interpolation no longer blends poses across an episode boundary.
+- A `null`/NaN pose hides that batch's body instead of moving it to the origin.
+- A legacy file missing one scalar in some frames plots a gap instead of
+  failing to load.
+
 ## [7.1.0] - 2026-11-20
 
 ### Added
