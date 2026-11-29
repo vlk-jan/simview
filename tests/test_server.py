@@ -489,3 +489,22 @@ def test_http_routes_refuse_rebound_host(client, host, status):
         "/batch-names", json={"names": ["a", "b"]}, headers={"host": host}
     )
     assert resp.status_code == status
+
+
+def test_model_and_states_are_inflated_for_clients_without_gzip(client):
+    for path in ("/model", "/states"):
+        resp = client.get(path, headers={"Accept-Encoding": "identity"})
+        assert resp.status_code == 200
+        assert "content-encoding" not in resp.headers
+        assert json.loads(resp.content)  # raw body is plain JSON
+        assert client.get(path).headers["content-encoding"] == "gzip"
+
+
+def test_identical_blobs_are_stored_and_served_once():
+    raw = "__b64__" + "AACAPwAAAEA="  # float32 [1.0, 2.0]
+    model = {"simBatches": 1, "bodies": [{"a": raw}, {"a": raw}], "terrain": None}
+    server = SimViewServer(data={"model": model, "states": []})
+    assert server.model_data is not None
+    body_a, body_b = server.model_data["bodies"]
+    assert body_a["a"] == body_b["a"]
+    assert len(server.blobs) == 1

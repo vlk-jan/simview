@@ -415,6 +415,24 @@ class SimViewServer:
 
         self.setup_routes()
 
+    def _register_blob(self, raw: bytes) -> str:
+        # Identical blobs (e.g. one point cloud's embedding repeated per
+        # batch) are stored and served once; each reference is still fetched
+        # into its own array by the client, so sharing a URL is safe.
+        blob_id = self._blob_ids.setdefault(raw, len(self.blobs))
+        if blob_id == len(self.blobs):
+            self.blobs.append(raw)
+        return f"/blob/{self._blob_token}/{blob_id}"
+
+    def _rewrite_model_blobs(self, model_data: dict) -> None:
+        # Free-form strings (metadata, names) are never blobs: a user
+        # string that happens to start with __b64__ must survive as-is.
+        keep = {
+            k: model_data.pop(k) for k in ("metadata", "batchNames") if k in model_data
+        }
+        rewrite_blobs(model_data, self._register_blob)
+        model_data.update(keep)
+
     def _pack_model(self) -> None:
         self.model_bytes = gzip.compress(orjson.dumps(self.model_data), compresslevel=1)
 
@@ -515,24 +533,13 @@ class SimViewServer:
         # lists the URLs is CORS-restricted), so it is 128-bit rather than the
         # few bits a pure cache-buster would need.
         self._blob_token = secrets.token_hex(16)
-
-        def register_blob(raw: bytes) -> str:
-            blob_id = len(self.blobs)
-            self.blobs.append(raw)
-            return f"/blob/{self._blob_token}/{blob_id}"
+        self._blob_ids: dict[bytes, int] = {}
+        register_blob = self._register_blob
 
         self.model_data = model_data
 
         if model_data is not None:
-            # Free-form strings (metadata, names) are never blobs: a user
-            # string that happens to start with __b64__ must survive as-is.
-            keep = {
-                k: model_data.pop(k)
-                for k in ("metadata", "batchNames")
-                if k in model_data
-            }
-            rewrite_blobs(model_data, register_blob)
-            model_data.update(keep)
+            self._rewrite_model_blobs(model_data)
 
         if is_columnar(states_data):
             # The file is already columnar (SimulationScene.save's default) --
@@ -578,28 +585,33 @@ class SimViewServer:
         async def index():
             return HTMLResponse(render_index(INDEX_HTML, str(Path(STATIC).parent)))
 
-        _gzip_headers = {"Content-Encoding": "gzip"}
+        def gzipped_json(payload: bytes, request: Request) -> Response:
+            # Stored gzipped; inflated only for the rare client (curl without
+            # --compressed, scripts) that doesn't accept gzip.
+            if "gzip" in request.headers.get("accept-encoding", ""):
+                return Response(
+                    content=payload,
+                    media_type="application/json",
+                    headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+                )
+            return Response(
+                content=gzip.decompress(payload),
+                media_type="application/json",
+                headers={"Vary": "Accept-Encoding"},
+            )
 
         @self.app.get("/model")
-        async def get_model():
+        async def get_model(request: Request):
             logger.debug("HTTP: Client requested /model")
             if self.model_bytes is not None:
-                return Response(
-                    content=self.model_bytes,
-                    media_type="application/json",
-                    headers=_gzip_headers,
-                )
+                return gzipped_json(self.model_bytes, request)
             return _not_found("Model")
 
         @self.app.get("/states")
-        async def get_states():
+        async def get_states(request: Request):
             logger.debug("HTTP: Client requested /states")
             if self.states_bytes is not None:
-                return Response(
-                    content=self.states_bytes,
-                    media_type="application/json",
-                    headers=_gzip_headers,
-                )
+                return gzipped_json(self.states_bytes, request)
             return _not_found("States")
 
         @self.app.get("/blob/{token}/{blob_id}")
@@ -639,8 +651,10 @@ class SimViewServer:
                 headers=headers,
             )
 
+        # Plain `def`: FastAPI runs it in its threadpool, so the model repack
+        # (orjson + gzip) and the sidecar write don't stall the event loop.
         @self.app.post("/batch-names")
-        async def set_batch_names(body: BatchNamesRequest):
+        def set_batch_names(body: BatchNamesRequest):
             if self.model_data is None:
                 return _not_found("Model")
             names = body.names
@@ -665,21 +679,22 @@ class SimViewServer:
                     status_code=400,
                 )
 
+            names_path = self._names_sidecar_path()
+            persisted = False
+            # One lock for memory and sidecar: this runs in a threadpool, so
+            # two renames could otherwise land on disk in the other order.
             with self._model_lock:
                 self.model_data["batchNames"] = names
                 self._pack_model()
-
-            names_path = self._names_sidecar_path()
-            persisted = False
-            if names_path:
-                try:
-                    payload = {"names": names, "source_mtime": self._fingerprint}
-                    names_path.write_text(json.dumps(payload))
-                    persisted = True
-                except OSError as e:
-                    logger.warning(
-                        "Failed to persist batch names to %s: %s", names_path, e
-                    )
+                if names_path:
+                    try:
+                        payload = {"names": names, "source_mtime": self._fingerprint}
+                        names_path.write_text(json.dumps(payload))
+                        persisted = True
+                    except OSError as e:
+                        logger.warning(
+                            "Failed to persist batch names to %s: %s", names_path, e
+                        )
 
             # persisted=False: in-memory scenes (show()/LiveViewer/SimViewLauncher)
             # have no file to key a sidecar on, so the rename lasts this server
