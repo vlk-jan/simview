@@ -91,6 +91,10 @@ _LIVE_FRAME_BUFFER_MAXLEN = 10_000
 # slicing the replay costs nothing there and avoids serializing (and buffering
 # in memory, twice) one multi-megabyte string for a long run.
 _CATCHUP_CHUNK_SIZE = 500
+# How long one client's send may stall before that client is dropped. Shorter
+# than live.py's _BROADCAST_TIMEOUT, so a stalled tab is evicted before the
+# sender gives up on the frame for everyone else.
+_CLIENT_SEND_TIMEOUT = 2.0
 
 
 class _RangeNotSatisfiable(Exception):
@@ -433,6 +437,19 @@ class SimViewServer:
         rewrite_blobs(model_data, self._register_blob)
         model_data.update(keep)
 
+    def set_model(self, model: dict) -> None:
+        """Replace the served model (live mode), e.g. after a body or state
+        attribute appeared mid-run. Keeps batch names renamed via
+        /batch-names. Already-open viewers only see it after a reload."""
+        # rewrite_blobs mutates, and the scene shares structure with `model`.
+        model = copy.deepcopy(model)
+        self._rewrite_model_blobs(model)
+        with self._model_lock:
+            if self.model_data and "batchNames" in self.model_data:
+                model["batchNames"] = self.model_data["batchNames"]
+            self.model_data = model
+            self._pack_model()
+
     def _pack_model(self) -> None:
         self.model_bytes = gzip.compress(orjson.dumps(self.model_data), compresslevel=1)
 
@@ -748,16 +765,24 @@ class SimViewServer:
         loop broadcast_frame runs on -- no frame can be appended between the
         final "nothing left to replay" check and the registration below.
 
-        (Frames pushed during the replay are picked up by the outer loop. A run
-        that overflows the whole frame buffer *while* one client is catching up
-        could skip a few frames in that client's replay; at that rate the
-        buffer's own bound is already dropping history anyway.)
+        Frames pushed during the replay are picked up by the outer loop, by
+        absolute frame index -- not by position, which a full (rotating)
+        buffer shifts on every push. Episode boundaries are replayed the same
+        way: `broadcast_episodes` only reaches registered clients, so any
+        change since this client fetched /model is sent before registering.
         """
-        replayed = 0
+        next_index = 0
+        sent_episodes = None
         while True:
-            buffered = list(self.frame_buffer)
-            pending = buffered[replayed:]
+            # list() copies the deque atomically; push_frame appends from the
+            # producer thread.
+            pending = [e for e in list(self.frame_buffer) if e[0] >= next_index]
+            episodes = (self.model_data or {}).get("episodes")
             if not pending:
+                if episodes is not None and episodes != sent_episodes:
+                    sent_episodes = episodes
+                    await websocket.send_text(dumps_json({"episodes": episodes}))
+                    continue  # the send yielded; frames may have arrived
                 self.ws_clients.add(websocket)
                 return
             for start in range(0, len(pending), _CATCHUP_CHUNK_SIZE):
@@ -770,7 +795,7 @@ class SimViewServer:
                         }
                     )
                 )
-            replayed += len(pending)
+            next_index = pending[-1][0] + 1
 
     def push_frame(self, frame: dict) -> None:
         """Record one new frame for catch-up (live mode). The caller
@@ -802,22 +827,34 @@ class SimViewServer:
     async def _broadcast_text(self, message: str) -> None:
         """Send one already-serialized message to every connected client.
 
-        A dead/broken socket is dropped rather than allowed to raise, since one
-        slow/gone client must never break the broadcast for the rest.
+        Clients are sent to concurrently, each with its own timeout, so one
+        slow tab can't hold up the others. A client whose send fails or stalls
+        is dropped and closed (a reload catches it up again from the buffer).
         """
-        if not self.ws_clients:
+        # Snapshot: a client connecting/disconnecting mid-broadcast mutates the set.
+        await asyncio.gather(
+            *(self._send_or_drop(client, message) for client in list(self.ws_clients))
+        )
+
+    async def _send_or_drop(self, client: WebSocket, message: str) -> None:
+        try:
+            await asyncio.wait_for(client.send_text(message), _CLIENT_SEND_TIMEOUT)
             return
-        dead = []
-        # Snapshot: send_text yields, and a client connecting/disconnecting
-        # meanwhile mutates the set, which would raise mid-iteration and drop
-        # the frame for everyone not yet reached.
-        for client in list(self.ws_clients):
-            try:
-                await client.send_text(message)
-            except Exception:
-                dead.append(client)
-        for client in dead:
-            self.ws_clients.discard(client)
+        except TimeoutError:
+            reason = f"stalled for over {_CLIENT_SEND_TIMEOUT:g}s"
+        except Exception as e:
+            reason = repr(e)
+        self.ws_clients.discard(client)
+        logger.warning(
+            "Dropped live viewer %s (%s); reloading the tab resumes the stream.",
+            client.client,
+            reason,
+        )
+        try:
+            # 1013 "try again later". Bounded: a stalled peer may never drain.
+            await asyncio.wait_for(client.close(code=1013), _CLIENT_SEND_TIMEOUT)
+        except Exception:
+            pass  # already gone
 
     async def broadcast_frame(self, frame: dict, frame_index: int) -> None:
         """Send one newly-pushed frame to every connected /ws/states client.
@@ -937,19 +974,11 @@ class ViewerHandle:
         self.iframe_height = iframe_height
         _warn_public_bind(host)
 
-        # Prefer uvicorn's modern sansio websocket implementation when the
-        # `websockets` package is available -- the default "auto" still selects
-        # the legacy implementation, which emits DeprecationWarnings. Fall back
-        # to "auto" (which degrades gracefully to wsproto/none) on a bare
-        # install without `websockets`.
-        try:
-            import websockets  # noqa: F401
-
-            ws = "websockets-sansio"
-        except ImportError:
-            ws = "auto"
+        # uvicorn's modern sansio implementation (`websockets` is a required
+        # dependency) -- "auto" still selects the legacy one, which emits
+        # DeprecationWarnings.
         config = uvicorn.Config(
-            app, host=host, port=self.port, log_level=log_level, ws=ws
+            app, host=host, port=self.port, log_level=log_level, ws="websockets-sansio"
         )
         self._uvicorn_server = uvicorn.Server(config)
 

@@ -377,6 +377,8 @@ export class SimView {
                     `<p>${escapeHtml(
                         "The server refused the connection. If the viewer was opened by hostname, " +
                         "open it by its address instead (e.g. http://10.0.0.5:5420). " +
+                        "If the server log says no WebSocket library was detected, reinstall " +
+                        "simview so its `websockets` dependency is installed. " +
                         "See the browser console and the server log for details.",
                     )}</p>`;
             }

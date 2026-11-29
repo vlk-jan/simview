@@ -16,6 +16,7 @@ import asyncio
 import json
 import threading
 import time
+from typing import Any
 
 import pytest
 
@@ -208,6 +209,8 @@ def test_broadcast_drops_dead_connection_without_raising(live_client):
     server, _client = live_client
 
     class _DeadSocket:
+        client = ("test", 0)
+
         async def send_text(self, _msg):
             raise RuntimeError("connection is closed")
 
@@ -424,3 +427,172 @@ def test_stop_flushes_queued_frames_before_shutting_down():
     live.stop()
 
     assert len(sent) == 5
+
+
+# --- Catch-up/broadcast regressions -------------------------------------------
+
+
+class _RecordingSocket:
+    """Fake WebSocket recording every message; `on_send` runs after each."""
+
+    client = ("test", 0)
+
+    def __init__(self, on_send=None):
+        self.messages = []
+        self.on_send = on_send
+
+    async def send_text(self, msg):
+        self.messages.append(json.loads(msg))
+        if self.on_send:
+            self.on_send()
+        await asyncio.sleep(0)
+
+
+def test_catchup_keeps_frames_pushed_mid_replay_once_the_buffer_is_full():
+    """A full deque rotates on every push, so the replay must follow
+    absolute frame indices rather than positions in the buffer."""
+    server = SimViewServer(
+        data={"model": _minimal_model_data(), "states": []},
+        live=True,
+        frame_buffer_size=5,
+    )
+    for i in range(10):
+        server.push_frame({"time": i * 0.1, "bodies": []})
+    pushes = iter(range(10, 13))
+    socket: Any = _RecordingSocket(
+        on_send=lambda: (
+            next(pushes, None) is not None
+            and server.push_frame({"time": 0.0, "bodies": []})
+        )
+    )
+
+    asyncio.run(server._send_catchup(socket))
+
+    indices = [
+        m["frameOffset"] + k for m in socket.messages for k in range(len(m["states"]))
+    ]
+    assert indices == list(range(5, 13))
+    assert socket in server.ws_clients
+
+
+def test_catchup_sends_episodes_marked_after_the_model_fetch():
+    server = SimViewServer(
+        data={"model": _minimal_model_data(), "states": []}, live=True
+    )
+    server.push_frame({"time": 0.0, "bodies": []})
+    episodes = [{"startIndex": 0, "label": "ep 1"}]
+    socket: Any = _RecordingSocket(on_send=lambda: server.set_episodes(episodes))
+
+    asyncio.run(server._send_catchup(socket))
+
+    assert socket.messages[-1] == {"episodes": episodes}
+    assert socket in server.ws_clients
+
+
+def test_a_stalled_client_is_dropped_without_holding_up_the_others(monkeypatch):
+    from simview import server as server_module
+
+    monkeypatch.setattr(server_module, "_CLIENT_SEND_TIMEOUT", 0.05)
+    server = SimViewServer(
+        data={"model": _minimal_model_data(), "states": []}, live=True
+    )
+
+    class _StalledSocket:
+        client = ("stalled", 0)
+
+        async def send_text(self, _msg):
+            await asyncio.sleep(3600)
+
+        async def close(self, code):
+            await asyncio.sleep(3600)
+
+    stalled: Any = _StalledSocket()
+    healthy: Any = _RecordingSocket()
+    server.ws_clients.update({stalled, healthy})
+
+    async def _run():
+        start = time.monotonic()
+        await server.broadcast_frame({"time": 0.0, "bodies": []}, 0)
+        await server.broadcast_frame({"time": 0.1, "bodies": []}, 1)
+        return time.monotonic() - start
+
+    elapsed = asyncio.run(_run())
+
+    assert [m["frameOffset"] for m in healthy.messages] == [0, 1]
+    assert stalled not in server.ws_clients
+    # Only the first broadcast waited on the stalled client (send + close).
+    assert elapsed < 0.5
+
+
+def test_a_real_client_that_stops_reading_is_evicted():
+    """Real uvicorn + socket: once the peer stops reading, sends must block on
+    transport backpressure (uvicorn>=0.45) and time out, instead of buffering
+    frames in server memory without limit."""
+    websockets_sync = pytest.importorskip("websockets.sync.client")
+    batches = 4096  # ~150 KB per frame, so a few MB fill the socket buffers
+    scene = SimulationScene(batch_size=batches, scalar_names=[], dt=0.1)
+    normals = torch.zeros(3, 4, 4)
+    normals[2] = 1.0
+    scene.create_terrain(
+        heightmap=torch.zeros(4, 4), normals=normals, x_lim=(-5, 5), y_lim=(-5, 5)
+    )
+    scene.create_body(
+        body_name="Box", shape_type=BodyShapeType.BOX, hx=0.5, hy=0.5, hz=0.5
+    )
+    pos = torch.rand(batches, 3)
+    quat = torch.zeros(batches, 4)
+    quat[:, 0] = 1.0
+    with LiveViewer(scene, preferred_port=5993, open_browser=False) as live:
+        with websockets_sync.connect(
+            # Short close_timeout: the server never answers a peer it evicted
+            # for not reading (uvicorn's keepalive reaps that connection).
+            f"ws://127.0.0.1:{live.port}/ws/states",
+            max_queue=1,
+            close_timeout=0.5,
+        ):
+            deadline = time.monotonic() + 5
+            while not live.server.ws_clients and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert live.server.ws_clients  # registered after (empty) catch-up
+            for i in range(400):  # ~60 MB, never read
+                live.push_state(i * 0.1, [SimViewBodyState("Box", pos, quat)])
+            deadline = time.monotonic() + 20
+            while live.server.ws_clients and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not live.server.ws_clients
+
+
+def test_an_attribute_first_pushed_mid_run_is_added_to_the_served_model(caplog):
+    scene = build_minimal_scene()
+    pos = torch.tensor([[0.0, 0.0, 1.0]])
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    with LiveViewer(scene, preferred_port=5992, open_browser=False) as live:
+        live.push_state(0.0, [SimViewBodyState("Box", pos, quat)])
+        assert "Live model changed" not in caplog.text
+        live.push_state(
+            0.1,
+            [SimViewBodyState("Box", pos, quat, optional_attributes={"velocity": pos})],
+        )
+        assert "Live model changed" in caplog.text
+        with TestClient(live.server.app) as client:
+            bodies = client.get("/model").json()["bodies"]
+        (box,) = [b for b in bodies if b["name"] == "Box"]
+        assert box["availableAttributes"] == ["velocity"]
+
+
+def test_a_mid_run_refresh_keeps_attributes_declared_up_front():
+    """Contacts declared before the first collision must survive a refresh
+    triggered by a different new attribute."""
+    scene = build_minimal_scene()
+    scene.model.bodies["Box"].set_available_attributes(["contacts"])
+    pos = torch.tensor([[0.0, 0.0, 1.0]])
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    with LiveViewer(scene, preferred_port=5991, open_browser=False) as live:
+        live.push_state(
+            0.0,
+            [SimViewBodyState("Box", pos, quat, optional_attributes={"force": pos})],
+        )
+        with TestClient(live.server.app) as client:
+            bodies = client.get("/model").json()["bodies"]
+        (box,) = [b for b in bodies if b["name"] == "Box"]
+        assert box["availableAttributes"] == ["contacts", "force"]

@@ -5,8 +5,10 @@ import logging
 import queue
 import threading
 
+from simview.model import OptionalBodyStateAttribute
 from simview.scene import SimulationScene
 from simview.server import SimViewServer, ViewerHandle
+from simview.utils import iter_names
 
 logger = logging.getLogger("simview.live")
 
@@ -22,6 +24,9 @@ _SENDER_JOIN_TIMEOUT = 5.0
 # Log every Nth dropped frame (plus always the first), so a persistently slow
 # client produces a steady trickle of warnings rather than one per frame.
 _DROP_LOG_INTERVAL = 100
+
+# Optional per-body state fields the model declares per body.
+_OPTIONAL_ATTRS = {a.value for a in OptionalBodyStateAttribute}
 
 # Queued by stop() to tell the sender thread to exit once it has drained
 # everything pushed before it.
@@ -65,6 +70,7 @@ class LiveViewer:
         # episode startIndex values index the full scene.states, so the live
         # frame indices must start after them.
         self.server.frames_pushed = len(scene.states)
+        self._served_attrs = self._declared_attrs()
 
         self._threaded = ViewerHandle(
             self.server.app,
@@ -109,9 +115,51 @@ class LiveViewer:
         self.scene.add_state(time, body_states, scalar_values=scalar_values)
         frame = self.scene.states[before]
 
+        if self._model_outdated(frame):
+            self._refresh_model(frame)
+
         index = self.server.frames_pushed
         self.server.push_frame(frame)
         self._enqueue((index, frame))
+
+    def _declared_attrs(self) -> dict[str, set[str]]:
+        """Each model body's declared optional attributes, as served."""
+        return {
+            name: {a.value for a in body.available_attributes or []}
+            for name, body in self.scene.model.bodies.items()
+        }
+
+    def _model_outdated(self, frame: dict) -> bool:
+        """Does `frame` carry a body or attribute the served model lacks? The
+        viewer ignores both (no markers/arrows for undeclared attributes, no
+        objects for unknown bodies)."""
+        for body in frame.get("bodies", []):
+            keys = set(body) & _OPTIONAL_ATTRS
+            for name in iter_names(body.get("name")):
+                served = self._served_attrs.get(name)
+                if served is None or not keys <= served:
+                    return True
+        return False
+
+    def _refresh_model(self, frame: dict) -> None:
+        # Merged into what's declared, not reconciled from the history: that
+        # would rescan every frame and drop attributes declared up front but
+        # not pushed yet (e.g. contacts before the first collision).
+        for body in frame.get("bodies", []):
+            keys = set(body) & _OPTIONAL_ATTRS
+            for name in iter_names(body.get("name")):
+                model_body = self.scene.model.bodies[name]
+                have = {a.value for a in model_body.available_attributes or []}
+                model_body.available_attributes = [
+                    a for a in OptionalBodyStateAttribute if a.value in have | keys
+                ] or None
+        self.server.set_model(self.scene.model.to_json())
+        self._served_attrs = self._declared_attrs()
+        logger.warning(
+            "Live model changed mid-run (new body or state attribute); "
+            "reload open viewer tabs to show it. Declare it before starting "
+            "the LiveViewer (create_body / available_attributes=) to avoid this."
+        )
 
     def mark_episode(self, label: str | None = None, start_index: int | None = None):
         """Mark the start of an episode at the current point in the stream.

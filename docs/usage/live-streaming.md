@@ -39,6 +39,12 @@ page is indistinguishable from a page on someone else's site, so it is refused
 (the browser shows an error instead of the loading splash, and the server logs
 the rejection).
 
+Declare every body and optional state attribute (`velocity`, `contacts`, ...) before
+starting the `LiveViewer` (`create_body`, `available_attributes=`): the viewer only builds
+objects, arrows and contact markers for what the model declares. If a pushed frame carries
+something new, the served `/model` is updated and a warning is logged, but tabs that are
+already open only show it after a reload.
+
 ## Backpressure
 
 `push_state` never blocks your simulation loop on the network. Frames go into a bounded
@@ -52,6 +58,11 @@ with LiveViewer(scene, queue_size=64) as live:
     ...
 print(live.dropped_frames)  # frames skipped on the wire, if any
 ```
+
+On the server side, each viewer gets its own send timeout (2 s): a tab that stops
+reading (a stalled tab, a saturated SSH tunnel) is disconnected and logged instead of
+buffering frames in server memory or holding up the other viewers. Reloading it
+resumes the stream from the catch-up buffer.
 
 Dropping only affects the live stream. Every pushed frame still lands in `scene.states`
 and in the catch-up buffer, so the saved recording is complete either way. `stop()` (and
