@@ -347,3 +347,42 @@ def test_grouped_body_names_columnarize(tmp_path):
     )
     for t in range(3):
         assert transform[t, 0, 2] == pytest.approx(float(t))
+
+
+def test_encode_floats_matches_float32_little_endian():
+    from simview.columnar import blob_floats, encode_floats
+
+    values = [0.0, 1.5, -2.25, 1e-3, 3.0e38]
+    assert blob_floats(encode_floats(values)) == list(
+        np.asarray(values, dtype="<f4").astype(float)
+    )
+    assert blob_floats(encode_floats([])) == []
+
+
+def test_plain_json_precision_lost_to_float32_is_warned_once(tmp_path, caplog):
+    from simview.columnar import columnarize_states, inline_blob
+
+    model = {"simBatches": 1, "scalarNames": ["wall"]}
+    utm = [[5_432_109.876, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0]]
+    states = [
+        {
+            "time": t,
+            "bodies": [{"name": "Box", "bodyTransform": utm}],
+            "wall": [1.7e9 + t],
+        }
+        for t in (0.0, 0.1)
+    ]
+    assert columnarize_states(states, model, inline_blob) is not None
+    assert caplog.text.count("'Box' bodyTransform loses") == 1
+    assert caplog.text.count("scalar 'wall' loses") == 1
+
+    caplog.clear()
+    small = [
+        {
+            "time": 0.0,
+            "bodies": [{"name": "Box", "bodyTransform": [[0.1] * 7]}],
+            "wall": [3.0],
+        }
+    ]
+    columnarize_states(small, model, inline_blob)
+    assert "loses" not in caplog.text

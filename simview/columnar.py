@@ -35,6 +35,8 @@ import base64
 import logging
 import os
 import struct
+import sys
+from array import array
 from typing import Any
 
 try:
@@ -120,7 +122,40 @@ def is_blob(value: Any) -> bool:
 
 def encode_floats(flat) -> str:
     """Pack a flat float sequence as an inline little-endian float32 blob."""
-    return inline_blob(struct.pack(f"<{len(flat)}f", *flat))
+    # array() packs in C; struct.pack(*flat) would first build a len(flat)
+    # argument tuple (10x the memory, 100x slower on long trajectories).
+    packed = array("f", flat)
+    if sys.byteorder == "big":
+        packed.byteswap()
+    return inline_blob(packed.tobytes())
+
+
+# A plain-JSON (float64) value whose float32 round trip moves it by more than
+# this is warned about: e.g. UTM coordinates (~0.5 m steps near 5e6) or
+# wall-clock scalars. Typical values (0.1, integers below 2**24) stay silent.
+_FLOAT32_WARN_ABS_ERROR = 1e-3
+
+
+def _to_float32(wide, what: str):
+    """A whole stacked field as contiguous float32, warning when that loses
+    more than _FLOAT32_WARN_ABS_ERROR -- the columnar layout is float32-only.
+    Called once per field (not per frame: that tripled the repack time)."""
+    assert np is not None
+    narrow = np.ascontiguousarray(wide, dtype="<f4")
+    if wide.dtype != narrow.dtype:  # float32 blob input can't lose anything
+        finite = np.isfinite(wide)
+        if finite.any():
+            err = float(np.abs(narrow[finite] - wide[finite]).max())
+            if err > _FLOAT32_WARN_ABS_ERROR:
+                logger.warning(
+                    "%s loses up to %.3g to float32 precision in the columnar "
+                    "layout (max |value| %.6g); subtract an offset (e.g. a local "
+                    "origin or start time) before saving to keep it.",
+                    what,
+                    err,
+                    float(np.abs(wide[finite]).max()),
+                )
+    return narrow
 
 
 def batch_rows(flat: list[float], per_row: int, batch_size: int) -> list | None:
@@ -182,7 +217,8 @@ def _decode_state_field_rows(value, width: int, batch_size: int):
         flat = np.frombuffer(blob_bytes(value), dtype="<f4")
     else:
         try:
-            arr = np.asarray(value, dtype="<f4")
+            # float64 for now: _to_float32 narrows the stacked field once.
+            arr = np.asarray(value, dtype=np.float64)
         except (ValueError, TypeError) as e:
             # Ragged / non-numeric rows: not repackable, keep the legacy layout
             # (as documented) rather than crash the server at load.
@@ -335,9 +371,10 @@ def columnarize_states(states_data: list, model_data: dict | None, register_blob
                         f"body '{body_name_value[key]}' field '{field}' is "
                         "missing from some frames"
                     )
-                stacked = np.ascontiguousarray(
-                    np.stack(per_frame_rows, axis=0), dtype="<f4"
-                )  # (T, B, k)
+                stacked = _to_float32(  # (T, B, k)
+                    np.stack(per_frame_rows, axis=0),
+                    f"'{body_name_value[key]}' {field}",
+                )
                 raw_fields[field] = stacked.tobytes()
             body_blobs.append((key, raw_fields))
 
@@ -346,7 +383,7 @@ def columnarize_states(states_data: list, model_data: dict | None, register_blob
             per_frame = []
             for state in states_data:
                 try:
-                    row = np.asarray(state[name], dtype="<f4")
+                    row = np.asarray(state[name], dtype=np.float64)
                 except (ValueError, TypeError) as e:
                     raise StatesShapeMismatch(f"scalar '{name}' is not numeric: {e}")
                 if row.ndim == 0:
@@ -357,7 +394,7 @@ def columnarize_states(states_data: list, model_data: dict | None, register_blob
                         f"({batch_size},)"
                     )
                 per_frame.append(row)
-            stacked = np.ascontiguousarray(np.stack(per_frame, axis=0), dtype="<f4")
+            stacked = _to_float32(np.stack(per_frame, axis=0), f"scalar '{name}'")
             scalar_blobs[name] = stacked.tobytes()
     except StatesShapeMismatch as e:
         logger.warning(
