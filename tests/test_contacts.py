@@ -36,3 +36,13 @@ def test_single_batch_contacts_are_wrapped_per_batch():
         [0, 2]
     ]
     assert SimViewBodyState._process_contacts([]) == []
+
+
+def test_list_of_per_batch_contact_tensors_is_one_row_per_batch():
+    """Each tensor is one batch's indices/mask, not a batch of its own."""
+    per_batch = [torch.tensor([0, 2]), torch.tensor([1])]
+    assert SimViewBodyState._process_contacts(per_batch) == [[0, 2], [1]]
+    masks = [torch.tensor([True, False, True]), torch.tensor([False, False, False])]
+    assert SimViewBodyState._process_contacts(masks) == [[0, 2], []]
+    with pytest.raises(ValueError, match="one 1-D"):
+        SimViewBodyState._process_contacts([torch.zeros(2, 3, dtype=torch.long)])

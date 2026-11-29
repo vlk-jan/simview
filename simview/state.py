@@ -169,7 +169,14 @@ class SimViewBodyState:
                 return []
             first = contacts[0]
             if isinstance(first, (torch.Tensor, np.ndarray)):
-                return [SimViewBodyState._process_contacts(c) for c in contacts]
+                # One tensor per batch: each processes to a single row.
+                rows = [SimViewBodyState._process_contacts(c) for c in contacts]
+                if any(len(r) != 1 for r in rows):
+                    raise ValueError(
+                        "A list of contact tensors needs one 1-D mask/index "
+                        "tensor per batch."
+                    )
+                return [r[0] for r in rows]
             elif isinstance(first, list):
                 return contacts
             else:
