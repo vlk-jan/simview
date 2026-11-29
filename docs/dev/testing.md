@@ -69,9 +69,13 @@ server 500s), not a substitute for unit coverage — see the comment in
 `windowedFields` and `embed` cover behavior that only shows up in a real browser
 (per-batch objects built lazily, episode navigation, a chart actually painting its
 data, range requests for a long trajectory's fields, and the embedding contract: a
-static bundle under `#data=`, `#ui=0`, `simview:ready`/`simview:frame` events). `playwright.config.js` starts two servers
-for these: one on `example_sim.json`, one on the episodic scene
-`make_episodic_scene.py` generates.
+static bundle under `#data=`, `#ui=0`, `simview:ready`/`simview:frame` events), and
+`pointcloud` checks GPU resources on a DRIFT-like scene (point clouds share one geometry
+per body; `renderer.info.memory` stays flat while switching batches and color modes),
+and `live` streams from a real `LiveViewer` over uvicorn's WebSocket (frames arrive, a
+reload catches up). `playwright.config.js` starts a server per scene: `example_sim.json`,
+the scenes `make_episodic_scene.py`, `make_static_scene.py` and `make_pointcloud_scene.py`
+generate, and `run_live_scene.py`'s live stream.
 
 ## CI
 
